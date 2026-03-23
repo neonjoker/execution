@@ -17,6 +17,7 @@ import sys
 import subprocess
 import argparse
 import concurrent.futures
+import uuid
 from datetime import datetime
 
 BASE_DIR    = os.path.dirname(os.path.realpath(__file__))
@@ -31,17 +32,26 @@ ALL_DATES = [
 ]
 
 
-def run_date(date_str: str, orders_tag: str = '') -> tuple:
+def run_date(date_str: str, orders_tag: str = '',
+             monitor_run_id: str = '', monitor_server_url: str = '',
+             worker_index: int = 0) -> tuple:
     """Run strategy for a single date in a subprocess. Returns (date, ok, output)."""
     print(f"[Runner] Starting {date_str} ...")
     t0 = datetime.now()
     cmd = [PYTHON_EXE, STRATEGY_PY, '--date', date_str]
     if orders_tag:
         cmd += ['--orders-tag', orders_tag]
+    # Build env with monitoring context injected (backward-compatible: no-op if absent)
+    env = os.environ.copy()
+    if monitor_server_url:
+        env['MONITOR_SERVER_URL']   = monitor_server_url
+        env['MONITOR_RUN_ID']       = monitor_run_id
+        env['MONITOR_WORKER_INDEX'] = str(worker_index)
     try:
         result = subprocess.run(
             cmd,
             cwd=BASE_DIR,
+            env=env,
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -79,6 +89,11 @@ def main():
 
     dates = [d.strip() for d in args.dates.split(',') if d.strip()]
     workers = min(args.workers, len(dates))
+    sorted_dates = sorted(dates)
+
+    # Monitoring context — backward-compatible: no-op if MONITOR_SERVER_URL not set
+    monitor_server_url = os.environ.get('MONITOR_SERVER_URL', '').strip()
+    monitor_run_id = f"run_{uuid.uuid4().hex[:8]}" if monitor_server_url else ''
 
     print(f"[Runner] Running {len(dates)} dates with {workers} workers")
     print(f"[Runner] Dates: {dates}")
@@ -86,20 +101,32 @@ def main():
     print(f"[Runner] Python:   {PYTHON_EXE}")
     if args.orders_tag:
         print(f"[Runner] Orders tag: {args.orders_tag}")
+    if monitor_server_url:
+        print(f"[Runner] Monitor: {monitor_server_url} run={monitor_run_id}")
     print()
 
     t0 = datetime.now()
     successes = []
     failures  = []
 
+    def _run(date_str: str) -> tuple:
+        wi = sorted_dates.index(date_str) if date_str in sorted_dates else 0
+        return run_date(
+            date_str,
+            orders_tag=args.orders_tag,
+            monitor_run_id=monitor_run_id,
+            monitor_server_url=monitor_server_url,
+            worker_index=wi,
+        )
+
     if workers == 1:
         # Sequential (easier to read output)
         for date in dates:
-            d, ok, _ = run_date(date, orders_tag=args.orders_tag)
+            d, ok, _ = _run(date)
             (successes if ok else failures).append(d)
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(run_date, d, args.orders_tag): d for d in dates}
+            futures = {pool.submit(_run, d): d for d in dates}
             for fut in concurrent.futures.as_completed(futures):
                 d, ok, _ = fut.result()
                 (successes if ok else failures).append(d)

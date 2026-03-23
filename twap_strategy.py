@@ -26,6 +26,13 @@ from datetime import datetime, timedelta
 from math import ceil
 from typing import Dict, List, Optional
 
+# Monitor client — no-op when MONITOR_SERVER_URL is not set
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    from monitor.client import MonitorClient as _MonitorClient
+except ImportError:
+    _MonitorClient = None
+
 # ---------------------------------------------------------------------------
 # DLL bootstrap — must happen before any hft_py import
 # ---------------------------------------------------------------------------
@@ -190,6 +197,24 @@ class TwapStrategy(BaseStrategy):
 
         all_symbols = sorted(self.orders_by_symbol.keys())
         print(f"[Init] {len(self.parent_orders)} parent orders, {len(all_symbols)} symbols")
+
+        # ── Monitor client ────────────────────────────────────────────────
+        version = self.config.get('version', 'v1.0')
+        _orders_tag_init = config_overrides.get('orders_tag', '') if config_overrides else ''
+        try:
+            self._monitor = _MonitorClient() if _MonitorClient is not None else None
+            if self._monitor is not None:
+                self._monitor.task_started(
+                    pid=os.getpid(),
+                    trade_date=self.date_str,
+                    version=version,
+                    template_name='twap_strategy',
+                    total_orders=len(self.parent_orders),
+                    orders_tag=_orders_tag_init or None,
+                )
+        except Exception as _me:
+            print(f"[Monitor] init error (non-fatal): {_me}")
+            self._monitor = None
 
         # ── Per-process DB isolation ──────────────────────────────────────
         template_db = os.path.join(
@@ -404,6 +429,19 @@ class TwapStrategy(BaseStrategy):
                     f"trades={len(self.trade_log)}"
                 )
                 self._last_heartbeat = now
+                try:
+                    if getattr(self, '_monitor', None) is not None:
+                        self._monitor.heartbeat(
+                            completed_orders=completed,
+                            total_orders=len(self.parent_orders),
+                            strategy_time=now.strftime('%Y-%m-%dT%H:%M:%S.%f'),
+                            pending_child_orders=pending,
+                            total_filled_volume=total_filled,
+                            total_volume=total_vol,
+                            trade_count=len(self.trade_log),
+                        )
+                except Exception as _me:
+                    pass
 
             # ── Guard: only act during trading hours ──────────────────────
             if not self._in_trading_hours(now):
@@ -801,9 +839,28 @@ class TwapStrategy(BaseStrategy):
                           f, default_flow_style=False, allow_unicode=True)
             print(f"Results saved to {out_path}")
 
+            # Notify monitor of completion
+            try:
+                if getattr(self, '_monitor', None) is not None:
+                    self._monitor.task_completed(
+                        completed_orders=len(completed),
+                        total_orders=total_orders,
+                        final_stats={
+                            'avg_completion': round(avg_completion, 4),
+                            'trade_count': len(self.trade_log),
+                        },
+                    )
+            except Exception:
+                pass
+
         except Exception as e:
             print(f"[ERROR on_exit] {e}")
             import traceback; traceback.print_exc()
+            try:
+                if getattr(self, '_monitor', None) is not None:
+                    self._monitor.task_failed(error=str(e))
+            except Exception:
+                pass
 
     def run(self):
         strategy_run()

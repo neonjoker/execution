@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+*.egg-info/
+dist/
+*.egg
+
+# Monitor DB (session-scoped, not committed)
+monitor/monitor.db
+monitor/monitor.db-shm
+monitor/monitor.db-wal
+
+# Strategy temp DBs
+db_path/
+
+# Node.js / Frontend
+monitor-ui/node_modules/
+monitor-ui/dist/
+monitor-ui/.vite/
+
+# Logs
+*.log
+log/
+
+# Env
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+
+# IDE
+.vscode/
+.idea/
