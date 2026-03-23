@@ -1,0 +1,121 @@
+"""
+Multi-day parallel backtest runner for twap_strategy.py.
+
+Usage:
+    # Single date
+    python run_backtest.py --dates 20251219
+
+    # All 13 Dec-2025 trading days, 4 parallel workers
+    python run_backtest.py --workers 4 --dates 20251215,20251216,20251217,20251218,20251219,20251222,20251223,20251224,20251225,20251226,20251229,20251230,20251231
+
+    # Followed by evaluation
+    python eval.py --dates 20251215,...,20251231 --tca
+"""
+
+import os
+import sys
+import subprocess
+import argparse
+import concurrent.futures
+from datetime import datetime
+
+BASE_DIR    = os.path.dirname(os.path.realpath(__file__))
+PYTHON_EXE  = os.path.join(BASE_DIR, '..', 'optimal_execution', '.venv',
+                            'Scripts', 'python.exe')
+STRATEGY_PY = os.path.join(BASE_DIR, 'twap_strategy.py')
+
+ALL_DATES = [
+    '20251215', '20251216', '20251217', '20251218', '20251219',
+    '20251222', '20251223', '20251224', '20251225', '20251226',
+    '20251229', '20251230', '20251231',
+]
+
+
+def run_date(date_str: str, orders_tag: str = '') -> tuple:
+    """Run strategy for a single date in a subprocess. Returns (date, ok, output)."""
+    print(f"[Runner] Starting {date_str} ...")
+    t0 = datetime.now()
+    cmd = [PYTHON_EXE, STRATEGY_PY, '--date', date_str]
+    if orders_tag:
+        cmd += ['--orders-tag', orders_tag]
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=7200,  # 2 hour max per date
+        )
+        elapsed = (datetime.now() - t0).total_seconds()
+        ok = result.returncode == 0
+        status = 'OK' if ok else f'FAILED(rc={result.returncode})'
+        print(f"[Runner] {date_str} {status} in {elapsed:.0f}s")
+        if not ok:
+            # Print last 30 lines of stderr for diagnosis
+            lines = (result.stderr or '').strip().splitlines()
+            for line in lines[-30:]:
+                print(f"  [{date_str}] {line}")
+        return date_str, ok, result.stdout + result.stderr
+    except subprocess.TimeoutExpired:
+        print(f"[Runner] {date_str} TIMEOUT after 2h")
+        return date_str, False, 'timeout'
+    except Exception as e:
+        print(f"[Runner] {date_str} ERROR: {e}")
+        return date_str, False, str(e)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Multi-day TWAP backtest runner')
+    parser.add_argument('--dates', type=str,
+                        default=','.join(ALL_DATES),
+                        help='Comma-separated dates YYYYMMDD (default: all 13 Dec-2025 dates)')
+    parser.add_argument('--workers', type=int, default=2,
+                        help='Parallel worker processes (default: 2)')
+    parser.add_argument('--orders-tag', type=str, default='',
+                        help='Load parent_orders_{tag}_{date}.yaml instead of default')
+    args = parser.parse_args()
+
+    dates = [d.strip() for d in args.dates.split(',') if d.strip()]
+    workers = min(args.workers, len(dates))
+
+    print(f"[Runner] Running {len(dates)} dates with {workers} workers")
+    print(f"[Runner] Dates: {dates}")
+    print(f"[Runner] Strategy: {STRATEGY_PY}")
+    print(f"[Runner] Python:   {PYTHON_EXE}")
+    if args.orders_tag:
+        print(f"[Runner] Orders tag: {args.orders_tag}")
+    print()
+
+    t0 = datetime.now()
+    successes = []
+    failures  = []
+
+    if workers == 1:
+        # Sequential (easier to read output)
+        for date in dates:
+            d, ok, _ = run_date(date, orders_tag=args.orders_tag)
+            (successes if ok else failures).append(d)
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(run_date, d, args.orders_tag): d for d in dates}
+            for fut in concurrent.futures.as_completed(futures):
+                d, ok, _ = fut.result()
+                (successes if ok else failures).append(d)
+
+    elapsed = (datetime.now() - t0).total_seconds()
+    print(f"\n[Runner] Done in {elapsed:.0f}s")
+    print(f"[Runner] Success ({len(successes)}): {sorted(successes)}")
+    if failures:
+        print(f"[Runner] Failed  ({len(failures)}): {sorted(failures)}")
+
+    # Print eval hint
+    done_dates = ','.join(sorted(successes))
+    if done_dates:
+        print(f"\nTo evaluate results:")
+        print(f"  python eval.py --dates {done_dates} --tca")
+
+
+if __name__ == '__main__':
+    main()

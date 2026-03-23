@@ -1,0 +1,28 @@
+# TWAP Execution Strategy — Configuration
+
+# Version — determines output subdirectory: results/{version}/
+version: v1.0
+
+# Engine
+account_id: 77869
+his_md_folder: D:/hdb_data
+bt_client_config_file_path: D:/GTHT/optimal_execution/db_path/config.db
+
+# TWAP scheduling
+slot_interval_sec: 30       # place one child order per 30s slot
+timer_interval_ms: 3000     # on_timer fires every 3s
+heartbeat_interval_sec: 60  # print [HeartBeat] every 60s
+
+# Cancel (撤单)
+cancel_timeout_sec: 45      # cancel order older than this
+cancel_max_extend: 2.0      # if at best price, extend up to cancel_max_extend × timeout
+
+# Forced tail fill (补单)
+# Tail phase triggered when: now >= min(po.end_time, 14:57) - tail_seconds
+tail_seconds: 180           # enter tail phase this many seconds before deadline
+tail_cancel_sec: 10         # cancel stale tail orders after this many seconds (no price extension)
+tail_tick_offset: 3         # aggressive price offset: ask1 + N*100 (buy) or bid1 - N*100 (sell)
+
+# Order sizing
+max_child_vol: 10000        # max shares per single child order
+commission_ratio: 0.00075
