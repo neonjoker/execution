@@ -343,6 +343,7 @@ def generate_from_tca(
             'start_time':   start_str,
             'end_time':     end_str,
             'window_type':  'tca_real',
+            'algo_inst_id': str(row["algo_inst_id"]),
         })
 
         real_vwap = 0.0

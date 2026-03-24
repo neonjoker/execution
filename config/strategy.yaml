@@ -26,3 +26,50 @@ tail_tick_offset: 3         # aggressive price offset: ask1 + N*100 (buy) or bid
 # Order sizing
 max_child_vol: 10000        # max shares per single child order
 commission_ratio: 0.00075
+
+# Adaptive mode (003-adaptive-twap-v1)
+adaptive:
+  enabled: false                    # adaptive_mode switch
+
+  # Model paths (relative to repo root)
+  fill_model_path: models/fill_model_v1.1.pkl
+  drift_model_path: models/drift_model_v1.1.pkl
+
+  # Fill prediction
+  fill_horizon_sec: 5
+
+  # Drift prediction
+  drift_horizon_sec: 10
+
+  # Liquidity budget
+  k_depth: 0.5
+  k_flow: 0.15
+
+  # Instant cost formula
+  alpha_impact: 3.0
+  c_passive: 0.2
+
+  # Urgency formula weights
+  w_urgency: 1.0
+  w_schedule_lag: 1.0
+  w_tail_proximity: 0.5
+
+  # Scoring weights
+  w_fill: 1.2
+  w_cost: 0.8
+  w_drift: 0.6
+  gamma_urgency: 1.0
+
+  # Hard constraints
+  urgency_low_threshold: 0.2        # below this: block AGGRESSIVE_PLUS
+  urgency_high_threshold: 1.5       # above this: block PASSIVE_BEST
+
+  # aggr_mult per action type
+  aggr_mult_passive_best: 0.6
+  aggr_mult_passive_improve: 0.8
+  aggr_mult_aggressive_cross: 1.0
+  aggr_mult_aggressive_plus: 1.2
+
+  # Decision log
+  decision_log_enabled: true
+  decision_log_flush_every: 100

@@ -37,3 +37,65 @@ export interface EventRecord {
   strategy_time: string | null;
   payload: Record<string, unknown>;
 }
+
+// Child-order analysis types (feature 002)
+
+export interface ParentOrderSummary {
+  parent_order_id: string;
+  symbol: string;
+  side: number;
+  total_qty: number;
+  start_time: string;
+  end_time: string;
+  run_id: string;
+  trade_date: string;
+  task_id: string;
+}
+
+export interface ChildOrderRecord {
+  cl_id: string;
+  parent_order_id: string;
+  symbol: string;
+  side: number;
+  volume: number;
+  price: number;
+  submit_time: string;
+  fill_status: string;
+  filled_volume: number;
+  filled_turnover: number;
+  is_ours: boolean;
+}
+
+export interface PriceTick {
+  timestamp: string;
+  price: number;
+  bid_price: number;
+  ask_price: number;
+  volume: number;
+}
+
+export interface ExecutionProgressPoint {
+  timestamp: string;
+  cumulative_qty: number;
+  cumulative_pct: number;
+  is_ours: boolean;
+}
+
+export interface AnalysisResponse {
+  parent_order: ParentOrderSummary;
+  price_series: PriceTick[];
+  our_orders: ChildOrderRecord[];
+  tca_orders: ChildOrderRecord[] | null;
+  our_progress: ExecutionProgressPoint[];
+  tca_progress: ExecutionProgressPoint[] | null;
+  has_tca_data: boolean;
+  tca_unavailable_reason: string | null;
+  fuzzy_match_tolerance_sec: number;
+}
+
+export interface ParentOrderListResponse {
+  parent_orders: ParentOrderSummary[];
+  run_id: string;
+  run_status: string;
+  total_count: number;
+}

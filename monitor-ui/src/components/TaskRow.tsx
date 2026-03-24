@@ -14,6 +14,7 @@ export function TaskRow({ task }: Props) {
 
   return (
     <tr>
+      <td />
       <td style={{ paddingLeft: 32 }}>
         <Link to={`/tasks/${task.task_id}`} style={{ fontFamily: 'monospace', fontSize: 12 }}>
           {task.trade_date}
@@ -45,6 +46,7 @@ export function TaskRow({ task }: Props) {
           ? new Date(task.last_heartbeat_at).toLocaleTimeString()
           : '-'}
       </td>
+      <td />
     </tr>
   );
 }

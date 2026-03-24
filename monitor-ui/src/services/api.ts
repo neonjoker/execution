@@ -33,3 +33,47 @@ export async function fetchTaskEvents(
   if (!res.ok) throw new Error(`GET events: ${res.status}`);
   return res.json();
 }
+
+export async function deleteRuns(runIds: string[]): Promise<{ deleted: number; tasks_deleted: number }> {
+  const url = `/api/runs?run_ids=${encodeURIComponent(runIds.join(','))}`;
+  const res = await fetch(url, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`DELETE /api/runs: ${res.status}`);
+  return res.json();
+}
+
+export async function fetchParentOrders(runId: string) {
+  const res = await fetch(`/api/analysis/${encodeURIComponent(runId)}/parent-orders`);
+  if (!res.ok) throw new Error(`GET /api/analysis/${runId}/parent-orders: ${res.status}`);
+  return res.json();
+}
+
+export async function fetchAnalysis(
+  parentOrderId: string,
+  runId: string,
+  includeTca = true,
+  tcaToleranceSec = 5,
+  timeoutMs = 30000,
+) {
+  const params = new URLSearchParams({
+    run_id: runId,
+    include_tca: String(includeTca),
+    tca_tolerance_sec: String(tcaToleranceSec),
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `/api/analysis/${encodeURIComponent(parentOrderId)}?${params}`,
+      { signal: controller.signal },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error(`请求超时（>${timeoutMs / 1000}s），后端未响应`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}

@@ -1,7 +1,7 @@
 """Pydantic response models for REST + WebSocket output."""
 
 from __future__ import annotations
-from typing import Optional, Any
+from typing import Optional, Any, List
 from pydantic import BaseModel
 
 
@@ -49,3 +49,67 @@ class EventRecord(BaseModel):
 class DashboardUpdate(BaseModel):
     type: str   # snapshot | task_update | run_update | task_added | run_added
     data: Any
+
+
+# ---------------------------------------------------------------------------
+# Child-order analysis models (feature 002)
+# ---------------------------------------------------------------------------
+
+class ParentOrderSummary(BaseModel):
+    parent_order_id: str
+    symbol: str
+    side: int
+    total_qty: int
+    start_time: str
+    end_time: str
+    run_id: str
+    trade_date: str
+    task_id: str
+
+
+class ChildOrderRecord(BaseModel):
+    cl_id: str
+    parent_order_id: str
+    symbol: str
+    side: int
+    volume: int
+    price: float
+    submit_time: str
+    fill_status: str
+    filled_volume: int
+    filled_turnover: float
+    is_ours: bool = True
+
+
+class PriceTick(BaseModel):
+    timestamp: str
+    price: float
+    bid_price: float
+    ask_price: float
+    volume: int
+
+
+class ExecutionProgressPoint(BaseModel):
+    timestamp: str
+    cumulative_qty: int
+    cumulative_pct: float
+    is_ours: bool = True
+
+
+class AnalysisResponse(BaseModel):
+    parent_order: ParentOrderSummary
+    price_series: List[PriceTick]
+    our_orders: List[ChildOrderRecord]
+    tca_orders: Optional[List[ChildOrderRecord]] = None
+    our_progress: List[ExecutionProgressPoint]
+    tca_progress: Optional[List[ExecutionProgressPoint]] = None
+    has_tca_data: bool
+    tca_unavailable_reason: Optional[str] = None
+    fuzzy_match_tolerance_sec: int = 5
+
+
+class ParentOrderListResponse(BaseModel):
+    parent_orders: List[ParentOrderSummary]
+    run_id: str
+    run_status: str
+    total_count: int

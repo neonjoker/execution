@@ -33,6 +33,16 @@ try:
 except ImportError:
     _MonitorClient = None
 
+# Adaptive modules — imported lazily to keep baseline path zero-overhead
+try:
+    from features.state_builder import StateBuilder as _StateBuilder
+    from strategy.action_generator import ActionGenerator as _ActionGenerator
+    from strategy.action_scorer import ActionScorer as _ActionScorer
+    from models.fill_model import FillModel as _FillModel
+    from models.drift_model import DriftModel as _DriftModel
+except ImportError:
+    _StateBuilder = _ActionGenerator = _ActionScorer = _FillModel = _DriftModel = None
+
 # ---------------------------------------------------------------------------
 # DLL bootstrap — must happen before any hft_py import
 # ---------------------------------------------------------------------------
@@ -246,6 +256,7 @@ class TwapStrategy(BaseStrategy):
         self.order_id_to_cl: Dict[str, str]  = {}        # engine order_id → cl_id
         self.latest_tick: Dict[str, dict]    = {}        # symbol → tick snapshot
         self.trade_log: List[dict]           = []
+        self.child_order_final_status: Dict[str, str] = {}  # cl_id → final fill_status
 
         # ── Config caches (hot path) ──────────────────────────────────────
         self._slot_sec   = float(self.config.get('slot_interval_sec', 30))
@@ -273,6 +284,39 @@ class TwapStrategy(BaseStrategy):
 
         # ── Heartbeat state ────────────────────────────────────────────────
         self._last_heartbeat: Optional[datetime] = None
+
+        # ── Adaptive mode (003-adaptive-twap-v1) ──────────────────────────
+        _adap_cfg = self.config.get('adaptive', {})
+        self._adaptive: bool = bool(_adap_cfg.get('enabled', False))
+        self._pending_decisions: Dict[str, tuple] = {}  # oid → (po, state, shortfall)
+
+        if self._adaptive:
+            if _StateBuilder is None:
+                print("[Adaptive] WARNING: adaptive modules not importable — falling back to baseline")
+                self._adaptive = False
+            else:
+                self._state_builder   = _StateBuilder()
+                self._action_generator = _ActionGenerator()
+                _fill_path  = os.path.join(self._base_dir,
+                                           _adap_cfg.get('fill_model_path',  'models/fill_model_v1.1.pkl'))
+                _drift_path = os.path.join(self._base_dir,
+                                           _adap_cfg.get('drift_model_path', 'models/drift_model_v1.1.pkl'))
+                _fill_model  = _FillModel(_fill_path)
+                _drift_model = _DriftModel(_drift_path)
+                if not _fill_model.is_loaded:
+                    print("[Adaptive] WARNING: FillModel not loaded, using fallback")
+                if not _drift_model.is_loaded:
+                    print("[Adaptive] WARNING: DriftModel not loaded, using fallback")
+                self._scorer = _ActionScorer(_adap_cfg, _fill_model, _drift_model)
+                _log_enabled = bool(_adap_cfg.get('decision_log_enabled', True))
+                if _log_enabled:
+                    _log_path = os.path.join(
+                        self._results_dir,
+                        f'decision_log_{self.date_str}.jsonl'
+                    )
+                    self._scorer.set_log_path(_log_path)
+                print(f"[Adaptive] mode enabled (fill_loaded={_fill_model.is_loaded} "
+                      f"drift_loaded={_drift_model.is_loaded})")
 
         # ── Subscriptions & timer ─────────────────────────────────────────
         # Split SH / SZ tick subscriptions into separate calls (avoids batch-size limit).
@@ -468,6 +512,8 @@ class TwapStrategy(BaseStrategy):
         """Collect submissions + cancellations across all parent orders."""
         submissions  = []
         cancellations = []
+        self._pending_decisions.clear()
+
         for oid, po in self.parent_orders.items():
             try:
                 if po.is_complete or not po.is_in_window(now):
@@ -485,6 +531,29 @@ class TwapStrategy(BaseStrategy):
             except Exception as e:
                 print(f"[ERROR process {oid}] {e}")
                 import traceback; traceback.print_exc()
+
+        # ── Adaptive: batch-score and submit all pending decisions ────────
+        if self._adaptive and self._pending_decisions:
+            try:
+                _adap_cfg = self.config.get('adaptive', {})
+                orders_batch = []
+                for oid, (po, state, vol) in self._pending_decisions.items():
+                    cands = self._action_generator.generate(state, po, vol, _adap_cfg)
+                    orders_batch.append((oid, po, state, cands))
+
+                scored = self._scorer.score_and_select_batch(orders_batch)
+                for oid, action, _ in scored:
+                    if action is not None:
+                        po = self.parent_orders.get(oid)
+                        if po is not None:
+                            price_int = int(round(action.order_price * 10000))
+                            submissions.append(
+                                self._prepare_child_order(oid, po, action.order_qty, price_int, now)
+                            )
+            except Exception as e:
+                print(f"[ERROR adaptive batch score] {e}")
+                import traceback; traceback.print_exc()
+
         return submissions, cancellations
 
     # =========================================================================
@@ -526,7 +595,24 @@ class TwapStrategy(BaseStrategy):
         if vol < lot:
             return cancels, None
 
-        # 3. Price at mid (追单: re-place at current mid after any cancel)
+        # 3a. Adaptive path: stash state for batch scoring in _execute_strategy
+        if self._adaptive:
+            _adap_cfg = self.config.get('adaptive', {})
+            active_pending = self._active_pending_volume(oid)
+            recent_trades: list = []  # on-timer batch: no StepTrade buffer in baseline
+            state = self._state_builder.build(
+                po, now, self.latest_tick, active_pending, recent_trades, self.trading_date
+            )
+            if state is None:
+                # Fallback to mid when tick unavailable
+                price = self._get_mid(po.symbol, po)
+                if price is None:
+                    return cancels, None
+                return cancels, self._prepare_child_order(oid, po, vol, price, now)
+            self._pending_decisions[oid] = (po, state, vol)
+            return cancels, None   # actual order emitted in batch
+
+        # 3b. Baseline path: price at mid (追单)
         price = self._get_mid(po.symbol, po)
         if price is None:
             return cancels, None
@@ -729,6 +815,7 @@ class TwapStrategy(BaseStrategy):
                 if status == 4:
                     info['active'] = False
                     self.active_pending_by_parent[parent_oid].discard(cl_id)
+                    self.child_order_final_status[cl_id] = 'filled'
                     if po.filled_volume >= po.total_volume:
                         po.is_complete = True
 
@@ -736,6 +823,10 @@ class TwapStrategy(BaseStrategy):
                 # Cancelled (6) or rejected (7)
                 info['active'] = False
                 self.active_pending_by_parent[parent_oid].discard(cl_id)
+                filled_so_far = self.pending_filled.get(cl_id, 0)
+                self.child_order_final_status[cl_id] = (
+                    'cancelled' if status == 6 else 'rejected'
+                ) if filled_so_far == 0 else 'partial_cancel'
 
         except Exception as e:
             print(f"[ERROR on_order] {e}")
@@ -769,6 +860,40 @@ class TwapStrategy(BaseStrategy):
     # =========================================================================
     # Exit: print results and save YAML
     # =========================================================================
+
+    def _write_child_orders_parquet(self) -> None:
+        """Write child order records to parquet for post-hoc analysis."""
+        try:
+            import pandas as pd
+            rows = []
+            for cl_id, info in self.pending_orders.items():
+                filled_vol = self.pending_filled.get(cl_id, 0)
+                price_real = info['price_int'] / self.aug_cons
+                filled_turnover = price_real * filled_vol
+                final_status = self.child_order_final_status.get(cl_id)
+                if final_status is None:
+                    final_status = 'filled' if filled_vol >= info['volume'] else 'active'
+                rows.append({
+                    'cl_id':           cl_id,
+                    'parent_order_id': info['parent_order_id'],
+                    'symbol':          info['symbol'],
+                    'side':            int(info['side']),
+                    'volume':          int(info['volume']),
+                    'price':           price_real,
+                    'submit_time':     pd.Timestamp(info['submit_time']),
+                    'fill_status':     final_status,
+                    'filled_volume':   int(filled_vol),
+                    'filled_turnover': float(filled_turnover),
+                })
+            if not rows:
+                return
+            df = pd.DataFrame(rows)
+            out_path = os.path.join(self._results_dir,
+                                    f'child_orders_{self.date_str}.parquet')
+            df.to_parquet(out_path, index=False)
+            print(f"Child orders saved to {out_path} ({len(rows)} records)")
+        except Exception as exc:
+            print(f"[WARN] Failed to write child orders parquet: {exc}")
 
     def on_exit(self, reason, user_data):
         try:
@@ -838,6 +963,17 @@ class TwapStrategy(BaseStrategy):
                            'trade_count': len(self.trade_log)},
                           f, default_flow_style=False, allow_unicode=True)
             print(f"Results saved to {out_path}")
+
+            # Save child orders for analysis feature
+            self._write_child_orders_parquet()
+
+            # Flush adaptive decision log
+            if self._adaptive and hasattr(self, '_scorer'):
+                try:
+                    self._scorer.close()
+                    print("[Adaptive] Decision log flushed.")
+                except Exception as _ae:
+                    print(f"[Adaptive] Decision log flush error: {_ae}")
 
             # Notify monitor of completion
             try:

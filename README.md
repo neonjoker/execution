@@ -64,6 +64,89 @@ python eval.py --dates 20251215,...,20251231 --version v1.0 --tca
 
 ---
 
+## Monitor Service
+
+实时监控仪表盘，用于跟踪回测运行状态，以及事后查看子订单执行分析。
+
+### 一次性安装
+
+```bash
+# 1. 安装后端依赖
+D:/GTHT/optimal_execution/.venv/Scripts/activate
+pip install -r requirements-monitor.txt
+
+# 2. 构建前端（需要 Node.js 20+）
+cd monitor-ui
+npm install
+npm run build
+cd ..
+```
+
+### 启动监控服务器
+
+```bash
+# 激活 venv
+D:/GTHT/optimal_execution/.venv/Scripts/activate
+
+# 启动后端（端口 8765，含静态前端）
+python -m monitor.server
+```
+
+服务启动后访问：`http://localhost:8765`
+
+### 带监控运行回测
+
+```bash
+# 激活 venv + 设置监控地址
+D:/GTHT/optimal_execution/.venv/Scripts/activate
+set MONITOR_SERVER_URL=http://localhost:8765
+
+# 单日回测（带监控）
+python twap_strategy.py --date 20251219
+
+# 多日并行回测（带监控）
+python run_backtest.py --workers 4
+```
+
+> 不设置 `MONITOR_SERVER_URL` 时，策略正常运行，仅不上报监控数据。
+
+### 前端开发模式（可选）
+
+如需热更新调试前端，可另开终端启动 Vite dev server：
+
+```bash
+cd monitor-ui
+npm run dev
+# 默认访问 http://localhost:5173（API 自动代理到 localhost:8765）
+```
+
+### 子订单分析页面
+
+回测完成后，在仪表盘的 **Completed Runs** 表格中点击 **Analyze →** 链接，即可进入子订单执行分析页面：
+
+```
+http://localhost:8765/analysis/{run_id}
+```
+
+页面功能：
+- 下拉框选择父订单，支持 Previous / Next 按钮逐个翻阅
+- **执行走势图**：价格序列 + 我方子订单（蓝色圆点）+ TCA 基准订单（红色菱形，可选）
+- **进度图**：累计成交量 % 随时间变化，与 TCA 对比
+
+> **注意**：子订单图表需要先有回测产生的 `results/{version}/child_orders_{date}.parquet` 文件。使用旧版本回测结果时图表为空，重新运行回测即可生成。
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `MONITOR_SERVER_URL` | 未设置（无监控） | 策略上报地址，如 `http://localhost:8765` |
+| `MONITOR_PORT` | `8765` | 监控服务器监听端口 |
+| `MONITOR_HEARTBEAT_TIMEOUT` | `30` | 任务心跳超时秒数，超时后标记为 stale |
+| `HDB_DATA_DIR` | `D:/hdb_data` | 历史行情数据目录（用于分析页面价格序列） |
+| `TCA_DATA_DIR` | `D:/tca_data` | TCA parquet 数据目录 |
+
+---
+
 ## Strategy Design
 
 ### Order Flow

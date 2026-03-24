@@ -105,11 +105,13 @@ async def _heartbeat_watchdog() -> None:
 # Additional routers (runs + tasks)
 # ---------------------------------------------------------------------------
 
-from monitor.router import runs as runs_router   # noqa: E402
-from monitor.router import tasks as tasks_router  # noqa: E402
+from monitor.router import runs as runs_router      # noqa: E402
+from monitor.router import tasks as tasks_router    # noqa: E402
+from monitor.router import analysis as analysis_router  # noqa: E402
 
 app.include_router(runs_router.router)
 app.include_router(tasks_router.router)
+app.include_router(analysis_router.router)
 
 
 # ---------------------------------------------------------------------------

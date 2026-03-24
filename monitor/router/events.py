@@ -131,6 +131,7 @@ async def _process_event(event: Any, raw: dict) -> None:
             task_id, "complete",
             completed_orders=event.completed_orders,
             total_orders=event.total_orders,
+            force_progress_100=True,  # Force progress to 100% on completion
         )
         task_row = await db.get_task(task_id)
         if task_row:

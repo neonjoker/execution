@@ -164,18 +164,31 @@ async def update_task_heartbeat(task_id: str, completed_orders: int,
 async def update_task_status(task_id: str, status: str,
                              completed_orders: Optional[int] = None,
                              total_orders: Optional[int] = None,
-                             error_message: Optional[str] = None) -> None:
+                             error_message: Optional[str] = None,
+                             force_progress_100: bool = False) -> None:
     now = _now_iso()
     async with aiosqlite.connect(DB_PATH) as db:
         if status in ("complete", "error"):
-            await db.execute(
-                """UPDATE tasks SET status=?, completed_at=?,
-                   completed_orders=COALESCE(?, completed_orders),
-                   total_orders=COALESCE(?, total_orders),
-                   error_message=COALESCE(?, error_message)
-                   WHERE task_id=?""",
-                (status, now, completed_orders, total_orders, error_message, task_id),
-            )
+            if force_progress_100:
+                # Force progress to 100% when task is marked complete
+                await db.execute(
+                    """UPDATE tasks SET status=?, completed_at=?,
+                       completed_orders=COALESCE(?, completed_orders),
+                       total_orders=COALESCE(?, total_orders),
+                       error_message=COALESCE(?, error_message),
+                       progress_pct=100.0
+                       WHERE task_id=?""",
+                    (status, now, completed_orders, total_orders, error_message, task_id),
+                )
+            else:
+                await db.execute(
+                    """UPDATE tasks SET status=?, completed_at=?,
+                       completed_orders=COALESCE(?, completed_orders),
+                       total_orders=COALESCE(?, total_orders),
+                       error_message=COALESCE(?, error_message)
+                       WHERE task_id=?""",
+                    (status, now, completed_orders, total_orders, error_message, task_id),
+                )
         else:
             await db.execute(
                 "UPDATE tasks SET status=? WHERE task_id=?",
@@ -260,6 +273,39 @@ async def count_task_events(task_id: str, event_type: Optional[str] = None) -> i
         async with db.execute(f"SELECT COUNT(*) FROM events {where}", params) as cur:
             row = await cur.fetchone()
     return row[0] if row else 0
+
+
+# ---------------------------------------------------------------------------
+# Delete helpers (for cleanup)
+# ---------------------------------------------------------------------------
+
+async def delete_run(run_id: str) -> int:
+    """Delete a run and all its associated tasks and events. Returns deleted task count."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        # First get count of tasks to be deleted
+        cur = await db.execute("SELECT COUNT(*) FROM tasks WHERE run_id=?", (run_id,))
+        task_count = (await cur.fetchone())[0]
+        await cur.close()
+
+        # Delete events for all tasks in this run
+        await db.execute("DELETE FROM events WHERE run_id=?", (run_id,))
+
+        # Delete tasks
+        await db.execute("DELETE FROM tasks WHERE run_id=?", (run_id,))
+
+        # Delete run
+        await db.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
+
+        await db.commit()
+    return task_count
+
+
+async def delete_runs(run_ids: list[str]) -> int:
+    """Delete multiple runs. Returns total deleted task count."""
+    total_deleted = 0
+    for run_id in run_ids:
+        total_deleted += await delete_run(run_id)
+    return total_deleted
 
 
 # ---------------------------------------------------------------------------

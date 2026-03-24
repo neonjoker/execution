@@ -270,3 +270,8 @@
 [21:34:44.552] [info] Start succeeded! : d:\code\github\hft\common\strategy_instance-inl.h[107]
 [21:38:52.377] [info] Backtest run elapsed: 248.392s : D:\code\github\hftbt\backtest\match_md_bt_source.cc[112]
 [21:38:54.938] [info] Strategy Exit for backtest finished, reason: 3 : d:\code\github\hft\common\strategy_instance-inl.h[692]
+[23:21:43.671] [info] Strategy Starting, run_mode: Backtest : d:\code\github\hft\common\strategy_instance-inl.h[73]
+[23:21:43.908] [info] Get codelist for: 2025/12/19 count: 68495 elapsed: 231 ms : D:\code\github\hftbt\backtest\match_handler.cc[885]
+[23:21:44.228] [info] Start succeeded! : d:\code\github\hft\common\strategy_instance-inl.h[107]
+[23:26:45.483] [info] Backtest run elapsed: 301.813s : D:\code\github\hftbt\backtest\match_md_bt_source.cc[112]
+[23:26:48.295] [info] Strategy Exit for backtest finished, reason: 3 : d:\code\github\hft\common\strategy_instance-inl.h[692]
