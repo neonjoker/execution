@@ -32,6 +32,27 @@ ALL_DATES = [
 ]
 
 
+# Global config for worker function (avoids pickle issues with nested functions)
+_worker_config = {
+    'orders_tag': '',
+    'monitor_run_id': '',
+    'monitor_server_url': '',
+    'sorted_dates': [],
+}
+
+
+def _run_worker(date_str: str) -> tuple:
+    """Module-level worker function for ProcessPoolExecutor (pickle-safe)."""
+    wi = _worker_config['sorted_dates'].index(date_str) if date_str in _worker_config['sorted_dates'] else 0
+    return run_date(
+        date_str,
+        orders_tag=_worker_config['orders_tag'],
+        monitor_run_id=_worker_config['monitor_run_id'],
+        monitor_server_url=_worker_config['monitor_server_url'],
+        worker_index=wi,
+    )
+
+
 def run_date(date_str: str, orders_tag: str = '',
              monitor_run_id: str = '', monitor_server_url: str = '',
              worker_index: int = 0) -> tuple:
@@ -105,28 +126,24 @@ def main():
         print(f"[Runner] Monitor: {monitor_server_url} run={monitor_run_id}")
     print()
 
+    # Set global config for worker function (avoids pickle issues)
+    _worker_config['orders_tag'] = args.orders_tag
+    _worker_config['monitor_run_id'] = monitor_run_id
+    _worker_config['monitor_server_url'] = monitor_server_url
+    _worker_config['sorted_dates'] = sorted_dates
+
     t0 = datetime.now()
     successes = []
     failures  = []
 
-    def _run(date_str: str) -> tuple:
-        wi = sorted_dates.index(date_str) if date_str in sorted_dates else 0
-        return run_date(
-            date_str,
-            orders_tag=args.orders_tag,
-            monitor_run_id=monitor_run_id,
-            monitor_server_url=monitor_server_url,
-            worker_index=wi,
-        )
-
     if workers == 1:
         # Sequential (easier to read output)
         for date in dates:
-            d, ok, _ = _run(date)
+            d, ok, _ = _run_worker(date)
             (successes if ok else failures).append(d)
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_run, d): d for d in dates}
+            futures = {pool.submit(_run_worker, d): d for d in dates}
             for fut in concurrent.futures.as_completed(futures):
                 d, ok, _ = fut.result()
                 (successes if ok else failures).append(d)

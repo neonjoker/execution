@@ -21,7 +21,7 @@ import shutil
 import time as _time
 import yaml
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from math import ceil
 from typing import Dict, List, Optional
@@ -42,6 +42,18 @@ try:
     from models.drift_model import DriftModel as _DriftModel
 except ImportError:
     _StateBuilder = _ActionGenerator = _ActionScorer = _FillModel = _DriftModel = None
+
+# v1.2 safety modules
+try:
+    from execution.inventory_ledger import InventoryLedger as _InventoryLedger
+    from execution.order_state_machine import OrderStateMachine as _OrderStateMachine
+    from execution.safety_checks import SafetyChecks as _SafetyChecks
+    from features.market_event_builder import MarketEventBuilder as _MarketEventBuilder
+    from models.resting_keep_model import RestingOrderKeepModel as _RestingKeepModel
+    from models.toxicity_model import ToxicityModel as _ToxicityModel
+except ImportError:
+    _InventoryLedger = _OrderStateMachine = _SafetyChecks = None
+    _MarketEventBuilder = _RestingKeepModel = _ToxicityModel = None
 
 # ---------------------------------------------------------------------------
 # DLL bootstrap — must happen before any hft_py import
@@ -255,6 +267,7 @@ class TwapStrategy(BaseStrategy):
         self.cl_to_order_id: Dict[str, str]  = {}        # cl_id → engine order_id
         self.order_id_to_cl: Dict[str, str]  = {}        # engine order_id → cl_id
         self.latest_tick: Dict[str, dict]    = {}        # symbol → tick snapshot
+        self._trade_buffer: Dict[str, deque] = {}        # symbol → rolling 30s trade list
         self.trade_log: List[dict]           = []
         self.child_order_final_status: Dict[str, str] = {}  # cl_id → final fill_status
 
@@ -285,10 +298,16 @@ class TwapStrategy(BaseStrategy):
         # ── Heartbeat state ────────────────────────────────────────────────
         self._last_heartbeat: Optional[datetime] = None
 
-        # ── Adaptive mode (003-adaptive-twap-v1) ──────────────────────────
+        # ── Adaptive mode (003-adaptive-twap-v1 / 004-adaptive-twap-v12) ────
         _adap_cfg = self.config.get('adaptive', {})
         self._adaptive: bool = bool(_adap_cfg.get('enabled', False))
         self._pending_decisions: Dict[str, tuple] = {}  # oid → (po, state, shortfall)
+        self._market_event_builder = None  # set in adaptive init if available
+
+        # v1.2 ledger/state machine (always created if adaptive, alongside parent orders)
+        self._ledgers: Dict[str, '_InventoryLedger'] = {}
+        self._state_machine: Optional['_OrderStateMachine'] = None
+        self._pending_reprice: Dict[str, object] = {}  # oid → pending reprice action
 
         if self._adaptive:
             if _StateBuilder is None:
@@ -307,7 +326,34 @@ class TwapStrategy(BaseStrategy):
                     print("[Adaptive] WARNING: FillModel not loaded, using fallback")
                 if not _drift_model.is_loaded:
                     print("[Adaptive] WARNING: DriftModel not loaded, using fallback")
-                self._scorer = _ActionScorer(_adap_cfg, _fill_model, _drift_model)
+
+                # v1.2: load RestingKeepModel and ToxicityModel
+                _keep_model  = None
+                _tox_model   = None
+                if _RestingKeepModel is not None:
+                    _keep_path = os.path.join(
+                        self._base_dir,
+                        _adap_cfg.get('resting_keep_model_path', 'models/resting_keep_model_v1.2.pkl'))
+                    _keep_model = _RestingKeepModel(_keep_path)
+                    if not _keep_model.is_loaded:
+                        print("[Adaptive] WARNING: RestingKeepModel not loaded, using fallback")
+                    else:
+                        print(f"[Adaptive] RestingKeepModel loaded from {_keep_path}")
+                if _ToxicityModel is not None:
+                    _tox_path = os.path.join(
+                        self._base_dir,
+                        _adap_cfg.get('toxicity_model_path', 'models/toxicity_model_v1.2.pkl'))
+                    _tox_model = _ToxicityModel(_tox_path)
+                    if not _tox_model.is_loaded:
+                        print("[Adaptive] WARNING: ToxicityModel not loaded, using fallback")
+                    else:
+                        print(f"[Adaptive] ToxicityModel loaded from {_tox_path}")
+
+                self._scorer = _ActionScorer(
+                    _adap_cfg, _fill_model, _drift_model,
+                    resting_keep_model=_keep_model,
+                    toxicity_model=_tox_model,
+                )
                 _log_enabled = bool(_adap_cfg.get('decision_log_enabled', True))
                 if _log_enabled:
                     _log_path = os.path.join(
@@ -317,6 +363,22 @@ class TwapStrategy(BaseStrategy):
                     self._scorer.set_log_path(_log_path)
                 print(f"[Adaptive] mode enabled (fill_loaded={_fill_model.is_loaded} "
                       f"drift_loaded={_drift_model.is_loaded})")
+
+                # v1.2: create InventoryLedger per parent order + shared OrderStateMachine
+                if _InventoryLedger is not None:
+                    self._ledgers = {
+                        oid: _InventoryLedger(oid, po.total_volume)
+                        for oid, po in self.parent_orders.items()
+                    }
+                    self._state_machine = _OrderStateMachine()
+                    print(f"[Adaptive] v1.2 Ledger+StateMachine initialised for "
+                          f"{len(self._ledgers)} parent orders")
+
+                # v1.2: MarketEventBuilder for order-flow features
+                if _MarketEventBuilder is not None:
+                    self._market_event_builder = _MarketEventBuilder(self.trading_date)
+                else:
+                    self._market_event_builder = None
 
         # ── Subscriptions & timer ─────────────────────────────────────────
         # Split SH / SZ tick subscriptions into separate calls (avoids batch-size limit).
@@ -448,6 +510,117 @@ class TwapStrategy(BaseStrategy):
             import traceback; traceback.print_exc()
 
     # =========================================================================
+    # Step-trade feed: populate rolling trade buffer for StateBuilder
+    # =========================================================================
+
+    def on_t2t_tick(self, tick_data, user_data):
+        """Consume .zc/.zw records for trade buffer and v1.2 order-flow features.
+
+        Field layout (bt_match_model=1, hft_py downgraded):
+          type==49 (ASCII '1'): step trade 逐笔成交
+          type==48 (ASCII '0'): step order 逐笔委托  — v1.2: routed to MarketEventBuilder
+
+        SH 成交: trade_flag  66='B' aggr-buy, 83='S' aggr-sell, 78='N' auction/unknown
+        SZ 成交: trade_flag  70='F' normal trade, 52='4' cancel → route to sz_cancel buffer
+                 bid_no != 0 → aggr buy  (C++ is_buy_order() convention)
+        """
+        try:
+            # ── type decode ──────────────────────────────────────────────────
+            ttype = tick_data.get('type', 49)
+            if isinstance(ttype, bytes):
+                ttype = ttype[0] if ttype else 49
+            else:
+                ttype = int(ttype)
+
+            symbol_raw = tick_data.get('symbol', b'')
+            symbol = (symbol_raw.decode('utf-8')
+                      if isinstance(symbol_raw, bytes) else str(symbol_raw))
+
+            # ── v1.2: route type==48 to MarketEventBuilder ───────────────────
+            if ttype == 48:
+                if self._market_event_builder is not None:
+                    self._market_event_builder.on_step_order(symbol, tick_data)
+                return
+
+            # ── type==49: 成交 — check SZ cancel ─────────────────────────────
+            if ttype != 49:
+                return
+
+            if symbol.startswith('SZ.'):
+                tf_raw = tick_data.get('trade_flag', 0)
+                if isinstance(tf_raw, bytes):
+                    tf_char = chr(tf_raw[0]) if tf_raw else ''
+                else:
+                    tf_char = chr(int(tf_raw)) if isinstance(tf_raw, int) else str(tf_raw).strip()
+                if tf_char == '4':
+                    # SZ cancel record — route to cancel buffer, skip trade buffer
+                    if self._market_event_builder is not None:
+                        self._market_event_builder.on_sz_cancel(symbol, tick_data)
+                    return
+
+            # ── v1.2: also route normal trades to MarketEventBuilder ─────────
+            if self._market_event_builder is not None:
+                self._market_event_builder.on_step_trade(symbol, tick_data)
+
+            qty = int(tick_data.get('qty', 0))
+            if qty <= 0:
+                return
+
+            # ── direction ─────────────────────────────────────────────────────
+            if symbol.startswith('SH.'):
+                bs_raw = tick_data.get('trade_flag', 78)
+                if isinstance(bs_raw, bytes):
+                    bs_char = chr(bs_raw[0]) if bs_raw else 'N'
+                else:
+                    bs_char = chr(int(bs_raw)) if isinstance(bs_raw, int) else str(bs_raw).strip()
+                if bs_char == 'B':
+                    direction = 1
+                elif bs_char == 'S':
+                    direction = -1
+                else:
+                    direction = 0   # auction / unknown
+
+            elif symbol.startswith('SZ.'):
+                tf_raw = tick_data.get('trade_flag', 0)
+                if isinstance(tf_raw, bytes):
+                    tf_char = chr(tf_raw[0]) if tf_raw else ''
+                else:
+                    tf_char = chr(int(tf_raw)) if isinstance(tf_raw, int) else str(tf_raw).strip()
+                if tf_char == '4':   # cancel record — skip
+                    return
+                if tf_char != 'F':   # unknown type — skip
+                    return
+                bid_no = int(tick_data.get('bid_no', 0))
+                direction = 1 if bid_no != 0 else -1   # C++ is_buy_order() convention
+            else:
+                return
+
+            # ── convert data_time (hhmmssmmm int) to datetime ─────────────────
+            dt_int = int(tick_data.get('data_time', 0))
+            hh = dt_int // 10_000_000
+            mm = (dt_int //    100_000) % 100
+            ss = (dt_int //      1_000) % 100
+            ms = dt_int % 1_000
+            trade_dt = self.trading_date.replace(
+                hour=hh, minute=mm, second=ss, microsecond=ms * 1000)
+
+            # ── append to rolling buffer and prune >30s ───────────────────────
+            price_raw = int(tick_data.get('price', 0))
+            buf = self._trade_buffer.setdefault(symbol, deque())
+            buf.append({
+                'trade_time': trade_dt,
+                'price':      price_raw / self.aug_cons,
+                'volume':     qty,
+                'direction':  direction,
+            })
+            cutoff = trade_dt - timedelta(seconds=30)
+            while buf and buf[0]['trade_time'] < cutoff:
+                buf.popleft()
+
+        except Exception as e:
+            print(f"[ERROR on_t2t_tick] {e}")
+
+    # =========================================================================
     # Timer: main execution loop
     # =========================================================================
 
@@ -514,6 +687,19 @@ class TwapStrategy(BaseStrategy):
         cancellations = []
         self._pending_decisions.clear()
 
+        # Pre-build per-symbol caches for this timer tick (B1, B2)
+        _tick_trades: dict = {}
+        _tick_order_events: dict = {}
+        if self._adaptive:
+            for _po in self.parent_orders.values():
+                if not _po.is_complete and _po.is_in_window(now):
+                    sym = _po.symbol
+                    if sym not in _tick_trades:
+                        _tick_trades[sym] = list(self._trade_buffer.get(sym, []))
+            if self._market_event_builder is not None:
+                for sym in _tick_trades:
+                    _tick_order_events[sym] = self._market_event_builder.get_order_events(sym, now)
+
         for oid, po in self.parent_orders.items():
             try:
                 if po.is_complete or not po.is_in_window(now):
@@ -522,11 +708,11 @@ class TwapStrategy(BaseStrategy):
                 if self._is_tail_phase(po, now):
                     cancels, order = self._process_tail_fill(oid, po, now)
                 else:
-                    cancels, order = self._process_twap_slot(oid, po, now)
+                    cancels, order = self._process_twap_slot(oid, po, now, _tick_trades, _tick_order_events)
 
                 cancellations.extend(cancels)
                 if order is not None:
-                    submissions.append(order)
+                    submissions.append(order)  # type: ignore[arg-type]
 
             except Exception as e:
                 print(f"[ERROR process {oid}] {e}")
@@ -538,18 +724,42 @@ class TwapStrategy(BaseStrategy):
                 _adap_cfg = self.config.get('adaptive', {})
                 orders_batch = []
                 for oid, (po, state, vol) in self._pending_decisions.items():
-                    cands = self._action_generator.generate(state, po, vol, _adap_cfg)
-                    orders_batch.append((oid, po, state, cands))
+                    ledger = self._ledgers.get(oid)
+                    # v1.2: use generate_unified if ledger+state_machine available
+                    if ledger is not None and self._state_machine is not None:
+                        cands = self._action_generator.generate_unified(
+                            state, po, ledger, self._state_machine, _adap_cfg)
+                        # Apply SafetyChecks filter
+                        if _SafetyChecks is not None:
+                            lot = po.lot_size()
+                            cands, blocked = _SafetyChecks.filter_actions(
+                                cands, ledger, self._state_machine,
+                                oid, lot)
+                        ledger_summary = ledger.summary()
+                    else:
+                        cands = self._action_generator.generate(state, po, vol, _adap_cfg)
+                        ledger_summary = {}
+                    orders_batch.append((oid, po, state, cands, ledger_summary))
 
-                scored = self._scorer.score_and_select_batch(orders_batch)
+                scored = self._scorer.score_and_select_batch(orders_batch, now=now)
                 for oid, action, _ in scored:
-                    if action is not None:
-                        po = self.parent_orders.get(oid)
-                        if po is not None:
-                            price_int = int(round(action.order_price * 10000))
-                            submissions.append(
-                                self._prepare_child_order(oid, po, action.order_qty, price_int, now)
-                            )
+                    if action is None:
+                        continue
+                    po = self.parent_orders.get(oid)
+                    if po is None:
+                        continue
+                    # Dispatch via _execute_action (v1.2) or direct placement (v1.1)
+                    ledger = self._ledgers.get(oid)
+                    if ledger is not None and self._state_machine is not None:
+                        order, extra_cancels = self._execute_action(oid, po, action, ledger, now)
+                        cancellations.extend(extra_cancels)
+                        if order is not None:
+                            submissions.append(order)
+                    else:
+                        price_int = int(round(action.order_price * 10000))
+                        submissions.append(
+                            self._prepare_child_order(oid, po, action.order_qty, price_int, now)
+                        )
             except Exception as e:
                 print(f"[ERROR adaptive batch score] {e}")
                 import traceback; traceback.print_exc()
@@ -557,11 +767,84 @@ class TwapStrategy(BaseStrategy):
         return submissions, cancellations
 
     # =========================================================================
+    # v1.2 Action execution dispatcher
+    # =========================================================================
+
+    def _execute_action(self, oid: str, po, action, ledger, now: datetime):
+        """
+        Dispatch chosen action to API calls. Returns (order_or_None, cancels_list).
+        Handles WAIT, KEEP_EXISTING, CANCEL_EXISTING, CANCEL_AND_REPRICE_*, PLACE_*.
+        """
+        atype = action.action_type
+
+        if atype in ('WAIT', 'KEEP_EXISTING'):
+            return None, []
+
+        if atype == 'CANCEL_EXISTING':
+            cancel_cl_id = action.cancel_target_cl_id
+            if cancel_cl_id:
+                order_id = self.cl_to_order_id.get(cancel_cl_id)
+                info = self.pending_orders.get(cancel_cl_id, {})
+                if order_id and info.get('active', False):
+                    info['active'] = False
+                    self.active_pending_by_parent[oid].discard(cancel_cl_id)
+                    if ledger is not None:
+                        try:
+                            ledger.on_cancel_requested(cancel_cl_id)
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.request_cancel(cancel_cl_id, now)
+                        except Exception:
+                            pass
+                    return None, [order_id]
+            return None, []
+
+        if atype in ('CANCEL_AND_REPRICE_PASSIVE', 'CANCEL_AND_CROSS'):
+            cancel_cl_id = action.cancel_target_cl_id
+            cancels = []
+            if cancel_cl_id:
+                order_id = self.cl_to_order_id.get(cancel_cl_id)
+                info = self.pending_orders.get(cancel_cl_id, {})
+                if order_id and info.get('active', False):
+                    info['active'] = False
+                    self.active_pending_by_parent[oid].discard(cancel_cl_id)
+                    if ledger is not None:
+                        try:
+                            ledger.on_cancel_requested(cancel_cl_id)
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.request_cancel(cancel_cl_id, now)
+                        except Exception:
+                            pass
+                    cancels.append(order_id)
+            # Queue re-place for next slot (cancel must confirm first)
+            self._pending_reprice[oid] = action
+            return None, cancels
+
+        # PLACE_* actions
+        lot = po.lot_size()
+        qty = action.order_qty
+        if _SafetyChecks is not None and ledger is not None:
+            qty = _SafetyChecks.clip_order_qty(qty, ledger, lot)
+            if not _SafetyChecks.pre_submission_check(qty, ledger, lot):
+                return None, []
+        if qty < lot:
+            return None, []
+
+        price_int = int(round(action.order_price * 10000))
+        return self._prepare_child_order(oid, po, qty, price_int, now), []
+
+    # =========================================================================
     # TWAP slot logic (normal phase)
     # =========================================================================
 
     def _process_twap_slot(self, oid: str, po: ParentOrder,
-                           now: datetime):
+                           now: datetime, tick_trades: dict = None,
+                           tick_order_events: dict = None):
         """
         Cancel stale orders (撤单), then place new order if TWAP target not met (追单).
         Returns (cancellations, order_or_None).
@@ -599,9 +882,20 @@ class TwapStrategy(BaseStrategy):
         if self._adaptive:
             _adap_cfg = self.config.get('adaptive', {})
             active_pending = self._active_pending_volume(oid)
-            recent_trades: list = []  # on-timer batch: no StepTrade buffer in baseline
+            recent_trades = tick_trades.get(po.symbol) if tick_trades is not None else None
+            if recent_trades is None:
+                recent_trades = list(self._trade_buffer.get(po.symbol, []))
+            # v1.2: pass ledger, state_machine, and order events to StateBuilder
+            ledger = self._ledgers.get(oid)
+            order_events = (tick_order_events.get(po.symbol)
+                            if tick_order_events else None)
+            if order_events is None and self._market_event_builder is not None:
+                order_events = self._market_event_builder.get_order_events(po.symbol, now)
             state = self._state_builder.build(
-                po, now, self.latest_tick, active_pending, recent_trades, self.trading_date
+                po, now, self.latest_tick, active_pending, recent_trades, self.trading_date,
+                ledger=ledger,
+                state_machine=self._state_machine,
+                recent_orders=order_events,
             )
             if state is None:
                 # Fallback to mid when tick unavailable
@@ -654,6 +948,13 @@ class TwapStrategy(BaseStrategy):
         if vol < lot:
             return cancels, None
         vol = min(vol, self._max_child)
+
+        # v1.2: clip by ledger available_to_send_qty (hard cap)
+        ledger = self._ledgers.get(oid)
+        if ledger is not None and _SafetyChecks is not None:
+            vol = _SafetyChecks.clip_order_qty(vol, ledger, lot)
+            if vol < lot:
+                return cancels, None
 
         price = self._get_aggressive_price(po.symbol, po.side)
         if price is None:
@@ -709,9 +1010,21 @@ class TwapStrategy(BaseStrategy):
                     if best > 0 and price == best:
                         continue  # still at best price — preserve queue
 
-            # Cancel
+            # Cancel — update ledger and state machine before appending
             info['active'] = False
             active_set.discard(cl_id)
+            parent_oid = info.get('parent_order_id', oid)
+            ledger = self._ledgers.get(parent_oid)
+            if ledger is not None:
+                try:
+                    ledger.on_cancel_requested(cl_id)
+                except Exception:
+                    pass
+            if self._state_machine is not None:
+                try:
+                    self._state_machine.request_cancel(cl_id, now)
+                except Exception:
+                    pass
             to_cancel.append(order_id)
 
         return to_cancel
@@ -752,6 +1065,27 @@ class TwapStrategy(BaseStrategy):
         }
         self.pending_filled[cl_id] = 0
         self.active_pending_by_parent[oid].add(cl_id)
+
+        # v1.2: ledger and state machine registration
+        ledger = self._ledgers.get(oid)
+        if ledger is not None:
+            try:
+                ledger.on_order_sent(cl_id, volume)
+            except ValueError as _ve:
+                # Available quantity exhausted — revert registration and skip
+                print(f"[Ledger] BLOCKED order cl={cl_id} oid={oid}: {_ve}")
+                self.pending_orders.pop(cl_id, None)
+                self.pending_filled.pop(cl_id, None)
+                self.active_pending_by_parent[oid].discard(cl_id)
+                self._cl_order_id -= 1
+                return None  # caller must handle None
+        if self._state_machine is not None:
+            price_yuan = price_int / self.aug_cons
+            try:
+                self._state_machine.register(cl_id, oid, volume, now, price_yuan)
+            except Exception as _se:
+                pass  # non-fatal
+
         return order
 
     # =========================================================================
@@ -778,7 +1112,35 @@ class TwapStrategy(BaseStrategy):
                     print(f"[OrderRsp] ERROR cl={cl_id} err={rsp.err_code} msg={rsp.err_msg}")
                     info = self.pending_orders[cl_id]
                     info['active'] = False
-                    self.active_pending_by_parent[info.get('parent_order_id', '')].discard(cl_id)
+                    parent_oid = info.get('parent_order_id', '')
+                    self.active_pending_by_parent[parent_oid].discard(cl_id)
+                    # v1.2: ledger + state machine rejection
+                    ledger = self._ledgers.get(parent_oid)
+                    if ledger is not None:
+                        try:
+                            ledger.on_order_rejected(cl_id, info.get('volume', 0))
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.confirm_reject(cl_id, self.now)
+                        except Exception:
+                            pass
+                else:
+                    # v1.2: order acknowledged working
+                    info = self.pending_orders.get(cl_id, {})
+                    parent_oid = info.get('parent_order_id', '')
+                    ledger = self._ledgers.get(parent_oid)
+                    if ledger is not None:
+                        try:
+                            ledger.on_order_working(cl_id, info.get('volume', 0))
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.transition_to_working(cl_id, self.now)
+                        except Exception:
+                            pass
         except Exception as e:
             print(f"[ERROR on_order_rsp] {e}")
             import traceback; traceback.print_exc()
@@ -800,6 +1162,7 @@ class TwapStrategy(BaseStrategy):
                 return
 
             status = order.order_status
+            ledger = self._ledgers.get(parent_oid)
 
             if status in (3, 4):
                 # Partial (3) or full fill (4)
@@ -811,6 +1174,17 @@ class TwapStrategy(BaseStrategy):
                 if diff > 0:
                     po.filled_volume  += diff
                     po.filled_turnover += order.filled_price * diff
+                    # v1.2: ledger + state machine fill
+                    if ledger is not None:
+                        try:
+                            ledger.on_fill(cl_id, diff)
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.record_fill(cl_id, diff, self.now)
+                        except Exception:
+                            pass
 
                 if status == 4:
                     info['active'] = False
@@ -818,6 +1192,19 @@ class TwapStrategy(BaseStrategy):
                     self.child_order_final_status[cl_id] = 'filled'
                     if po.filled_volume >= po.total_volume:
                         po.is_complete = True
+
+            elif status == 2:
+                # Working/acknowledged (may not always be sent)
+                if ledger is not None:
+                    try:
+                        ledger.on_order_working(cl_id, info.get('volume', 0))
+                    except Exception:
+                        pass
+                if self._state_machine is not None:
+                    try:
+                        self._state_machine.transition_to_working(cl_id, self.now)
+                    except Exception:
+                        pass
 
             elif status in (6, 7):
                 # Cancelled (6) or rejected (7)
@@ -827,6 +1214,31 @@ class TwapStrategy(BaseStrategy):
                 self.child_order_final_status[cl_id] = (
                     'cancelled' if status == 6 else 'rejected'
                 ) if filled_so_far == 0 else 'partial_cancel'
+
+                # v1.2: ledger + state machine terminal
+                if status == 6:
+                    remaining = max(0, info.get('volume', 0) - filled_so_far)
+                    if ledger is not None:
+                        try:
+                            ledger.on_cancel_confirmed(cl_id, remaining)
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.confirm_cancel(cl_id, remaining, self.now)
+                        except Exception:
+                            pass
+                else:  # rejected
+                    if ledger is not None:
+                        try:
+                            ledger.on_order_rejected(cl_id, info.get('volume', 0))
+                        except Exception:
+                            pass
+                    if self._state_machine is not None:
+                        try:
+                            self._state_machine.confirm_reject(cl_id, self.now)
+                        except Exception:
+                            pass
 
         except Exception as e:
             print(f"[ERROR on_order] {e}")

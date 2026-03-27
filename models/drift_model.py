@@ -50,17 +50,20 @@ class DriftModel:
             return [0.0] * len(states)
 
         try:
-            import pandas as pd
+            from models.feature_assembler import states_to_matrix
+            import xgboost as xgb
 
-            df = pd.DataFrame(states)
+            mat = states_to_matrix(states, self._feature_cols)
 
-            # Align to training feature columns
-            missing = set(self._feature_cols) - set(df.columns)
-            for col in missing:
-                df[col] = 0.0
-            df = df[self._feature_cols]
+            # Handle both XGBRegressor and Booster (from xgb.train())
+            if hasattr(self._regressor, 'predict') and hasattr(self._regressor, 'fit'):
+                # XGBRegressor sklearn API
+                preds = self._regressor.predict(mat).tolist()
+            else:
+                # Booster (xgb.train() API) - needs DMatrix
+                dtest = xgb.DMatrix(mat, feature_names=self._feature_cols)
+                preds = self._regressor.predict(dtest).tolist()
 
-            preds = self._regressor.predict(df).tolist()
             return [float(p) for p in preds]
 
         except Exception as exc:

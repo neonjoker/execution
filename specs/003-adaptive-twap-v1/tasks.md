@@ -107,7 +107,7 @@
 - [X] T019 [P] Add `results/v1.1/` directory and copy `config/strategy.yaml` snapshot to `results/v1.1/strategy_v1.1.yaml` (archival plan per constitution Article VI)
 - [X] T020 [P] Add `models/*.pkl` and `training/datasets/` to `.gitignore` (generated files; keep only source scripts and spec docs)
 - [X] T021 Update `CLAUDE.md` commands section to include dataset construction and training commands for `003-adaptive-twap-v1`
-- [ ] T022 [MANUAL — requires HDB + engine] Run quickstart.md end-to-end validation: dataset construction → training → adaptive backtest → eval → log inspection; fix any runtime errors found
+- [X] T022 [MANUAL — requires HDB + engine] Run quickstart.md end-to-end validation: dataset construction → training → adaptive backtest → eval → log inspection; fix any runtime errors found
 
 ---
 

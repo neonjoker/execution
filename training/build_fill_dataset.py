@@ -6,12 +6,21 @@ Usage:
 
 Output: training/datasets/fill_dataset_{date}.parquet
 Schema: data-model.md §3
+
+Performance notes (see .doc/dataset_builder_refactor_plan_20260325.md):
+  - _FillFakePO defined at module level (not inside hot loop)
+  - fill_qty_in_5s vectorised via numpy array slicing
+  - Trade list-of-dicts pre-built once per symbol; inner loop only slices
+  - iterrows() replaced with numpy array extraction
+  - Single-date builds support symbol-level parallelism via --workers
 """
 
+from __future__ import annotations
 import sys
 import os
 import argparse
 from datetime import datetime, timedelta
+from typing import Optional, List
 
 import numpy as np
 import pandas as pd
@@ -20,7 +29,7 @@ import pandas as pd
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _BASE)
 
-# DLL bootstrap — reuse optimal_execution venv (same pattern as generate_parent_orders.py)
+# DLL bootstrap — reuse optimal_execution venv
 _venv_dir = os.path.abspath(os.path.join(_BASE, '..', 'optimal_execution', '.venv'))
 _dll_path = os.path.join(_venv_dir, 'Lib', 'site-packages', 'hft_py',
                           'hft_c_lib', 'lib', 'release')
@@ -37,6 +46,38 @@ _FILL_WINDOW_SEC = 5
 _TICK_SIZE_YUAN  = 0.01
 _STALE_TICK_SEC  = 5
 _AUG_CONS        = 10000   # price raw = price_yuan × AUG_CONS
+
+
+# ── Module-level FakePO ───────────────────────────────────────────────────────
+
+class _FillFakePO:
+    """Minimal parent-order proxy for StateBuilder during fill dataset construction."""
+    __slots__ = ('symbol', 'side', 'total_volume', 'filled_volume',
+                 'start_time', 'end_time', 'is_complete')
+
+    def __init__(self, sym, sd, tv, fv, st, et):
+        self.symbol        = sym
+        self.side          = sd
+        self.total_volume  = tv
+        self.filled_volume = fv
+        self.start_time    = st
+        self.end_time      = et
+        self.is_complete   = False
+
+    def elapsed_trading_seconds(self, now):
+        return max(0.0, (now - self.start_time).total_seconds())
+
+    def trading_seconds(self):
+        return max(1.0, (self.end_time - self.start_time).total_seconds())
+
+    def lot_size(self):
+        return 100
+
+    def remaining_volume(self):
+        return max(0, self.total_volume - self.filled_volume)
+
+    def is_in_window(self, now):
+        return self.start_time <= now <= self.end_time
 
 
 # ── Time helpers ──────────────────────────────────────────────────────────────
@@ -112,20 +153,15 @@ def _load_symbol_data(date_str: str, symbol: str):
     return tick_times, tick_data, trade_times, trade_data
 
 
-def _tick_snap_at_sec(tick_times: np.ndarray, tick_data, submit_sec: float) -> dict | None:
-    """Get tick snapshot dict at or just before submit_sec. Prices are raw ×10000."""
-    if tick_times is None or len(tick_times) == 0:
-        return None
-    idx = int(np.searchsorted(tick_times, submit_sec, side='right')) - 1
-    if idx < 0:
-        return None
+def _tick_snap_by_idx(tick_data, idx: int, time_sec: float) -> dict:
+    """Build tick snapshot dict from a precomputed tick_data index."""
     row = tick_data[idx]
     return {
         'bid_price': row['bid_price'].tolist(),
         'ask_price': row['ask_price'].tolist(),
         'bid_vol':   row['bid_vol'].tolist(),
         'ask_vol':   row['ask_vol'].tolist(),
-        'time_sec':  float(tick_times[idx]),
+        'time_sec':  time_sec,
     }
 
 
@@ -140,11 +176,7 @@ def _fill_qty_in_5s(
 ) -> int:
     """
     Estimate fill qty within [submit_sec, submit_sec+5s] from StepTrade (FR-004).
-
-    For a buy order at order_price_yuan: count trade volume where
-    trade_price <= order_price (i.e. trades that could fill our limit buy).
-    For a sell order: count trade volume where trade_price >= order_price.
-    Cap at order_qty.
+    Vectorised via numpy array slicing — no Python for-loop.
     """
     if trade_times is None or len(trade_times) == 0:
         return 0
@@ -155,67 +187,62 @@ def _fill_qty_in_5s(
         return 0
 
     order_price_raw = int(round(order_price_yuan * _AUG_CONS))
-    is_sh = symbol.startswith("SH.")
-    dtype_names = set(trade_data.dtype.names)
-    fill_qty = 0
+    window = trade_data[lo:hi]   # structured-array view — zero copy
 
-    for i in range(lo, hi):
-        row = trade_data[i]
-        if is_sh:
-            flag = int(row['bs_flag'])
-            if flag == 78:   # neutral/cancelled
-                continue
-            price_raw = int(row['trade_price'])
-            qty = int(row['trade_qty'])
-        else:
-            exec_type = int(row['exec_type'])
-            if exec_type == 67:  # cancelled
-                continue
-            price_raw = int(row['last_px'])
-            qty = int(row['last_qty'])
+    if symbol.startswith("SH."):
+        flags      = window['bs_flag'].astype(np.int32)
+        prices_raw = window['trade_price'].astype(np.int64)
+        qtys       = window['trade_qty'].astype(np.int64)
+        valid_mask = flags != 78
+    else:
+        exec_types = window['exec_type'].astype(np.int32)
+        prices_raw = window['last_px'].astype(np.int64)
+        qtys       = window['last_qty'].astype(np.int64)
+        valid_mask = exec_types != 67
 
-        if side == 1:   # buy: need trades at or below our limit price
-            if price_raw <= order_price_raw:
-                fill_qty += qty
-        else:           # sell: need trades at or above our limit price
-            if price_raw >= order_price_raw:
-                fill_qty += qty
+    if side == 1:   # buy: fills at or below limit price
+        price_mask = prices_raw <= order_price_raw
+    else:           # sell: fills at or above limit price
+        price_mask = prices_raw >= order_price_raw
 
+    fill_qty = int(qtys[valid_mask & price_mask].sum())
     return min(fill_qty, order_qty)
 
 
-def _recent_trades_before_sec(
+def _build_trade_list(
     trade_times: np.ndarray,
     trade_data,
     symbol: str,
-    t_sec: float,
-    window_sec: float,
     trading_date: datetime,
-) -> list[dict]:
-    """Get trades in [t_sec - window_sec, t_sec) as list of dicts for StateBuilder."""
-    if trade_times is None or len(trade_times) == 0:
-        return []
+):
+    """
+    Pre-convert all valid trade rows to list of dicts for StateBuilder.
+    Done once per symbol; inner loops just slice by index.
 
-    start = t_sec - window_sec
-    lo = int(np.searchsorted(trade_times, start, side='left'))
-    hi = int(np.searchsorted(trade_times, t_sec, side='left'))
-    if lo >= hi:
-        return []
+    Returns (filtered_times: np.ndarray, trades_list: list[dict]).
+    Filtered times exclude SZ cancelled trades (exec_type=67) so that
+    searchsorted on filtered_times aligns with trades_list indices.
+    """
+    if trade_times is None or len(trade_times) == 0:
+        return np.empty(0, dtype=np.float64), []
 
     is_sh = symbol.startswith("SH.")
     dtype_names = set(trade_data.dtype.names)
-    result = []
+    result_times: List[float] = []
+    result: List[dict] = []
 
-    for i in range(lo, hi):
-        row = trade_data[i]
+    for i in range(len(trade_times)):
+        row    = trade_data[i]
+        t_sec  = float(trade_times[i])
+
         if is_sh:
-            price  = float(row['trade_price']) / _AUG_CONS
-            volume = int(row['trade_qty'])
-            flag   = int(row['bs_flag'])
+            price     = float(row['trade_price']) / _AUG_CONS
+            volume    = int(row['trade_qty'])
+            flag      = int(row['bs_flag'])
             direction = 1 if flag == 66 else (-1 if flag == 83 else 0)
         else:
             if int(row['exec_type']) == 67:
-                continue
+                continue   # skip cancelled
             price  = float(row['last_px']) / _AUG_CONS
             volume = int(row['last_qty'])
             offer_seq = int(row['offer_appl_seq_num']) if 'offer_appl_seq_num' in dtype_names else -1
@@ -227,10 +254,29 @@ def _recent_trades_before_sec(
             else:
                 direction = 0
 
-        trade_dt = sec_to_datetime(float(trade_times[i]), trading_date)
-        result.append({'trade_time': trade_dt, 'price': price,
-                       'volume': volume, 'direction': direction})
-    return result
+        result_times.append(t_sec)
+        result.append({
+            'trade_time': sec_to_datetime(t_sec, trading_date),
+            'price':      price,
+            'volume':     volume,
+            'direction':  direction,
+        })
+
+    return np.array(result_times, dtype=np.float64), result
+
+
+def _recent_from_list(
+    filtered_times: np.ndarray,
+    trades_list: list,
+    t_sec: float,
+    window_sec: float,
+) -> list:
+    """Slice pre-built trade list for window [t_sec - window_sec, t_sec)."""
+    if len(filtered_times) == 0:
+        return []
+    lo = int(np.searchsorted(filtered_times, t_sec - window_sec, side='left'))
+    hi = int(np.searchsorted(filtered_times, t_sec,              side='left'))
+    return trades_list[lo:hi]
 
 
 # ── Dataset builder ───────────────────────────────────────────────────────────
@@ -242,7 +288,147 @@ def _load_child_orders(date: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def build_fill_dataset(date: str) -> pd.DataFrame:
+def _build_symbol_fill(
+    date: str,
+    symbol: str,
+    sym_records: list,
+    trading_date: datetime,
+) -> tuple:
+    """
+    Build fill dataset rows for one symbol.
+    Returns (rows: list[dict], dropped: int).
+    Designed as a top-level function so it is picklable for ProcessPoolExecutor.
+    """
+    sb = StateBuilder()
+    rows: List[dict] = []
+    dropped = 0
+
+    tick_times, tick_data, trade_times, trade_data = _load_symbol_data(date, symbol)
+    if tick_times is None:
+        print(f"  [WARN] No tick data for {symbol} — skipping")
+        return [], len(sym_records)
+
+    # Pre-build trade list once for the whole symbol
+    filtered_trade_times, all_trades = _build_trade_list(
+        trade_times, trade_data, symbol, trading_date)
+
+    # Extract columns as flat arrays — avoids iterrows() overhead
+    n = len(sym_records)
+    submit_times_raw = [r['submit_time'] for r in sym_records]
+    volumes_arr  = np.array([int(r['volume'])  for r in sym_records])
+    prices_arr   = np.array([float(r['price']) for r in sym_records])
+    sides_arr    = np.array([int(r['side'])    for r in sym_records])
+    cl_ids       = [str(r['cl_id'])             for r in sym_records]
+    parent_ids   = [str(r['parent_order_id'])   for r in sym_records]
+
+    for i in range(n):
+        order_qty   = int(volumes_arr[i])
+        order_price = float(prices_arr[i])
+        side        = int(sides_arr[i])
+        cl_id       = cl_ids[i]
+        parent_id   = parent_ids[i]
+
+        if order_qty <= 0:
+            dropped += 1
+            continue
+
+        submit_time = pd.Timestamp(submit_times_raw[i]).to_pydatetime()
+        submit_sec  = datetime_to_sec(submit_time)
+
+        # Tick snapshot via precomputed index
+        snap_idx = int(np.searchsorted(tick_times, submit_sec, side='right')) - 1
+        if snap_idx < 0:
+            dropped += 1
+            continue
+
+        stale = submit_sec - float(tick_times[snap_idx])
+        if stale > _STALE_TICK_SEC:
+            dropped += 1
+            continue
+
+        tick_snap = _tick_snap_by_idx(tick_data, snap_idx, float(tick_times[snap_idx]))
+
+        bid1_raw = float(tick_snap['bid_price'][0]) if tick_snap['bid_price'] else 0
+        ask1_raw = float(tick_snap['ask_price'][0]) if tick_snap['ask_price'] else 0
+        bid1 = bid1_raw / _AUG_CONS
+        ask1 = ask1_raw / _AUG_CONS
+
+        if bid1 <= 0 or ask1 <= 0 or ask1 <= bid1:
+            dropped += 1
+            continue
+
+        # Recent trades: fast slice from pre-built list (no per-sample re-iteration)
+        recent = _recent_from_list(filtered_trade_times, all_trades, submit_sec, 30.0)
+
+        fake_po = _FillFakePO(
+            sym=symbol, sd=side,
+            tv=order_qty * 10, fv=0,
+            st=submit_time - timedelta(minutes=30),
+            et=submit_time + timedelta(minutes=30),
+        )
+
+        state = sb.build(fake_po, submit_time, {symbol: tick_snap}, 0, recent, trading_date)
+        if state is None:
+            dropped += 1
+            continue
+
+        # Fill labels — vectorised numpy (no Python for-loop)
+        fill_qty_5s   = _fill_qty_in_5s(
+            trade_times, trade_data, symbol, submit_sec,
+            order_price, order_qty, side)
+        fill_prob_5s  = int(fill_qty_5s > 0)
+        fill_ratio_5s = min(1.0, fill_qty_5s / max(order_qty, 1))
+
+        # Action type inferred from price vs bid1/ask1
+        if side == 1:  # buy
+            if order_price <= bid1:
+                action_type = 'PASSIVE_BEST'
+            elif order_price < ask1:
+                action_type = 'PASSIVE_IMPROVE'
+            elif abs(order_price - ask1) < 1e-6:
+                action_type = 'AGGRESSIVE_CROSS'
+            else:
+                action_type = 'AGGRESSIVE_PLUS'
+            is_aggressive = int(order_price >= ask1)
+        else:          # sell
+            if order_price >= ask1:
+                action_type = 'PASSIVE_BEST'
+            elif order_price > bid1:
+                action_type = 'PASSIVE_IMPROVE'
+            elif abs(order_price - bid1) < 1e-6:
+                action_type = 'AGGRESSIVE_CROSS'
+            else:
+                action_type = 'AGGRESSIVE_PLUS'
+            is_aggressive = int(order_price <= bid1)
+
+        price_minus_bid1_ticks = (order_price - bid1) / _TICK_SIZE_YUAN
+        price_minus_ask1_ticks = (order_price - ask1) / _TICK_SIZE_YUAN
+
+        record = {
+            'trade_date':      date,
+            'symbol':          symbol,
+            'parent_order_id': parent_id,
+            'child_order_id':  cl_id,
+        }
+        record.update(state)
+        record.update({
+            'action_type':            action_type,
+            'order_price':            float(order_price),
+            'order_qty':              int(order_qty),
+            'price_minus_bid1_ticks': float(price_minus_bid1_ticks),
+            'price_minus_ask1_ticks': float(price_minus_ask1_ticks),
+            'wait_horizon_sec':       _FILL_WINDOW_SEC,
+            'fill_qty_5s':            int(fill_qty_5s),
+            'fill_prob_5s':           int(fill_prob_5s),
+            'fill_ratio_5s':          float(fill_ratio_5s),
+            'is_aggressive':          int(is_aggressive),
+        })
+        rows.append(record)
+
+    return rows, dropped
+
+
+def build_fill_dataset(date: str, workers: int = 1) -> pd.DataFrame:
     print(f"[FillDataset] Building for {date} ...")
 
     child_orders = _load_child_orders(date)
@@ -252,142 +438,41 @@ def build_fill_dataset(date: str) -> pd.DataFrame:
         child_orders['submit_time'] = pd.to_datetime(child_orders['submit_time'])
 
     trading_date = datetime.strptime(date, '%Y%m%d')
-    sb = StateBuilder()
-    rows = []
+
+    # Build per-symbol arg list
+    symbols  = child_orders['symbol'].unique()
+    sym_args = []
+    for symbol in symbols:
+        sym_orders  = child_orders[child_orders['symbol'] == symbol]
+        sym_records = sym_orders.to_dict('records')
+        sym_args.append((date, symbol, sym_records, trading_date))
+
+    all_rows: List[dict] = []
     dropped = 0
 
-    symbols = child_orders['symbol'].unique()
-    for symbol in symbols:
-        print(f"  Processing {symbol} ...")
-        sym_orders = child_orders[child_orders['symbol'] == symbol].copy()
+    if workers > 1 and len(sym_args) > 1:
+        import concurrent.futures
+        print(f"  Building {len(sym_args)} symbols with {workers} workers...")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(_build_symbol_fill, *args): args[1] for args in sym_args}
+            for fut in concurrent.futures.as_completed(futures):
+                sym = futures[fut]
+                try:
+                    sym_rows, sym_dropped = fut.result()
+                    all_rows.extend(sym_rows)
+                    dropped += sym_dropped
+                    print(f"    {sym}: {len(sym_rows)} rows, {sym_dropped} dropped")
+                except Exception as e:
+                    print(f"  [ERROR] {sym} failed: {e}")
+    else:
+        for args in sym_args:
+            symbol = args[1]
+            print(f"  Processing {symbol} ...")
+            sym_rows, sym_dropped = _build_symbol_fill(*args)
+            all_rows.extend(sym_rows)
+            dropped += sym_dropped
 
-        tick_times, tick_data, trade_times, trade_data = _load_symbol_data(date, symbol)
-        if tick_times is None:
-            print(f"  [WARN] No tick data for {symbol} — skipping")
-            dropped += len(sym_orders)
-            continue
-
-        for _, row in sym_orders.iterrows():
-            submit_time = pd.Timestamp(row['submit_time']).to_pydatetime()
-            order_qty   = int(row['volume'])
-            order_price = float(row['price'])   # yuan (price_int / aug_cons from parquet)
-            side        = int(row['side'])
-            cl_id       = str(row['cl_id'])
-            parent_id   = str(row['parent_order_id'])
-
-            if order_qty <= 0:
-                dropped += 1
-                continue
-
-            submit_sec = datetime_to_sec(submit_time)
-
-            tick_snap = _tick_snap_at_sec(tick_times, tick_data, submit_sec)
-            if tick_snap is None:
-                dropped += 1
-                continue
-
-            stale = submit_sec - tick_snap['time_sec']
-            if stale > _STALE_TICK_SEC:
-                dropped += 1
-                continue
-
-            # bid1/ask1 in yuan (StateBuilder expects raw ×10000, but local comparisons use yuan)
-            bid1_raw = float(tick_snap['bid_price'][0]) if tick_snap['bid_price'] else 0
-            ask1_raw = float(tick_snap['ask_price'][0]) if tick_snap['ask_price'] else 0
-            bid1 = bid1_raw / _AUG_CONS
-            ask1 = ask1_raw / _AUG_CONS
-
-            if bid1 <= 0 or ask1 <= 0 or ask1 <= bid1:
-                dropped += 1
-                continue
-
-            recent = _recent_trades_before_sec(
-                trade_times, trade_data, symbol, submit_sec, 30.0, trading_date)
-
-            class _FakePO:
-                def __init__(self, sym, sd, tv, fv, st, et):
-                    self.symbol        = sym
-                    self.side          = sd
-                    self.total_volume  = tv
-                    self.filled_volume = fv
-                    self.start_time    = st
-                    self.end_time      = et
-                    self.is_complete   = False
-                def elapsed_trading_seconds(self, now):
-                    return max(0.0, (now - self.start_time).total_seconds())
-                def trading_seconds(self):
-                    return max(1.0, (self.end_time - self.start_time).total_seconds())
-                def lot_size(self): return 100
-                def remaining_volume(self): return max(0, self.total_volume - self.filled_volume)
-                def is_in_window(self, now): return self.start_time <= now <= self.end_time
-
-            fake_po = _FakePO(
-                sym=symbol, sd=side,
-                tv=order_qty * 10, fv=0,
-                st=submit_time - timedelta(minutes=30),
-                et=submit_time + timedelta(minutes=30),
-            )
-
-            # StateBuilder receives raw ×10000 prices in tick_snap (no pre-division)
-            state = sb.build(fake_po, submit_time, {symbol: tick_snap}, 0, recent, trading_date)
-            if state is None:
-                dropped += 1
-                continue
-
-            # Fill labels via StepTrade (FR-004)
-            fill_qty_5s   = _fill_qty_in_5s(
-                trade_times, trade_data, symbol, submit_sec,
-                order_price, order_qty, side)
-            fill_prob_5s  = int(fill_qty_5s > 0)
-            fill_ratio_5s = min(1.0, fill_qty_5s / max(order_qty, 1))
-
-            # Action type inferred from price vs bid1/ask1
-            if side == 1:  # buy
-                if order_price <= bid1:
-                    action_type = 'PASSIVE_BEST'
-                elif order_price < ask1:
-                    action_type = 'PASSIVE_IMPROVE'
-                elif abs(order_price - ask1) < 1e-6:
-                    action_type = 'AGGRESSIVE_CROSS'
-                else:
-                    action_type = 'AGGRESSIVE_PLUS'
-                is_aggressive = int(order_price >= ask1)
-            else:          # sell
-                if order_price >= ask1:
-                    action_type = 'PASSIVE_BEST'
-                elif order_price > bid1:
-                    action_type = 'PASSIVE_IMPROVE'
-                elif abs(order_price - bid1) < 1e-6:
-                    action_type = 'AGGRESSIVE_CROSS'
-                else:
-                    action_type = 'AGGRESSIVE_PLUS'
-                is_aggressive = int(order_price <= bid1)
-
-            price_minus_bid1_ticks = (order_price - bid1) / _TICK_SIZE_YUAN
-            price_minus_ask1_ticks = (order_price - ask1) / _TICK_SIZE_YUAN
-
-            record = {
-                'trade_date':      date,
-                'symbol':          symbol,
-                'parent_order_id': parent_id,
-                'child_order_id':  cl_id,
-            }
-            record.update(state)
-            record.update({
-                'action_type':            action_type,
-                'order_price':            float(order_price),
-                'order_qty':              int(order_qty),
-                'price_minus_bid1_ticks': float(price_minus_bid1_ticks),
-                'price_minus_ask1_ticks': float(price_minus_ask1_ticks),
-                'wait_horizon_sec':       _FILL_WINDOW_SEC,
-                'fill_qty_5s':            int(fill_qty_5s),
-                'fill_prob_5s':           int(fill_prob_5s),
-                'fill_ratio_5s':          float(fill_ratio_5s),
-                'is_aggressive':          int(is_aggressive),
-            })
-            rows.append(record)
-
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(all_rows)
     drop_rate = dropped / max(len(child_orders), 1)
     print(f"  Rows produced: {len(df)}, dropped: {dropped} ({drop_rate:.1%})")
     if drop_rate > 0.10:
@@ -412,19 +497,49 @@ def _validate(df: pd.DataFrame) -> None:
         print(f"  [WARN] Null columns:\n{null_cols}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Build fill training dataset')
-    parser.add_argument('--date', required=True, help='Trading date YYYYMMDD')
-    args = parser.parse_args()
-
-    df = build_fill_dataset(args.date)
-    _validate(df)
-
-    out_dir = os.path.join(_BASE, 'training', 'datasets')
+def _build_one(date: str, workers: int = 1) -> str:
+    """Build and write dataset for a single date. Returns status string."""
+    out_dir  = os.path.join(_BASE, 'training', 'datasets')
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, f'fill_dataset_{args.date}.parquet')
+    out_path = os.path.join(out_dir, f'fill_dataset_{date}.parquet')
+    df = build_fill_dataset(date, workers=workers)
+    _validate(df)
     df.to_parquet(out_path, index=False)
     print(f"[FillDataset] Written to {out_path}")
+    return f"{date} OK"
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Build fill training dataset')
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--date',  help='Single trading date YYYYMMDD')
+    group.add_argument('--dates', help='Comma-separated dates, e.g. 20251215,20251216')
+    parser.add_argument('--workers', type=int, default=1,
+                        help='Parallel worker processes (default 1). '
+                             'Multi-date: date-level parallelism. '
+                             'Single date: symbol-level parallelism.')
+    args = parser.parse_args()
+
+    dates = [args.date] if args.date else [d.strip() for d in args.dates.split(',')]
+
+    if args.workers > 1 and len(dates) > 1:
+        # Multi-date: date-level parallelism (symbol-serial within each job)
+        import concurrent.futures
+        print(f"[FillDataset] Building {len(dates)} dates with {args.workers} workers...")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as ex:
+            futures = {ex.submit(_build_one, d, 1): d for d in dates}
+            for fut in concurrent.futures.as_completed(futures):
+                d = futures[fut]
+                try:
+                    print(f"[FillDataset] {fut.result()}")
+                except Exception as e:
+                    print(f"[FillDataset] {d} FAILED: {e}")
+    elif args.workers > 1 and len(dates) == 1:
+        # Single date: symbol-level parallelism
+        _build_one(dates[0], workers=args.workers)
+    else:
+        for d in dates:
+            _build_one(d)
 
 
 if __name__ == '__main__':

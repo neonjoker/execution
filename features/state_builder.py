@@ -38,12 +38,16 @@ class StateBuilder:
         active_pending_qty: int,
         recent_trades: list[dict],  # StepTrade dicts in rolling window
         trading_date: datetime,
+        ledger=None,                # InventoryLedger (v1.2, optional)
+        state_machine=None,         # OrderStateMachine (v1.2, optional)
+        recent_orders: list = None, # StepOrder events in rolling window (v1.2, optional)
     ) -> Optional[dict]:
         """
         Returns state dict (see data-model.md §1) or None if tick unavailable.
         Uses only data from t <= now (no future leakage).
         """
         tick = latest_tick.get(po.symbol)
+        now_ts = now.timestamp()
         if tick is None:
             return None
 
@@ -164,8 +168,8 @@ class StateBuilder:
         })
 
         # ── 3. Short-term market features ────────────────────────────────────
-        ret_features = self._compute_return_features(po.symbol, now, mid, recent_trades)
-        state.update(ret_features)
+        trade_features = self._compute_all_trade_features(now_ts, mid, recent_trades)
+        state.update(trade_features)
 
         # ── 4. Intraday context ──────────────────────────────────────────────
         minute_of_day = (now.hour * 60 + now.minute) - _OPEN_START
@@ -190,6 +194,79 @@ class StateBuilder:
             'distance_to_close_sec':    float(distance_to_close_sec),
         })
 
+        # ── v1.2 extensions ──────────────────────────────────────────────────
+
+        # §3b Ledger summary
+        if ledger is not None:
+            state.update({
+                'cum_filled_qty':        ledger.cum_filled_qty,
+                'live_working_qty':      ledger.live_working_qty,
+                'cancel_pending_qty':    ledger.cancel_pending_qty,
+                'available_to_send_qty': ledger.available_to_send_qty,
+            })
+
+        # §3c Extended trade-flow (from recent_trades) — merged into _compute_all_trade_features
+
+        # §3d Order-flow features (from recent_orders / StepOrder events)
+        if recent_orders is not None:
+            order_flow = self._compute_order_flow_features(now_ts, recent_orders)
+            state.update(order_flow)
+        else:
+            state.update({
+                'add_buy_volume_3s':    0,
+                'add_sell_volume_3s':   0,
+                'cancel_buy_volume_3s': 0,
+                'cancel_sell_volume_3s': 0,
+                'cancel_to_add_ratio_3s': 0.0,
+            })
+
+        # §3e Resting order features
+        if state_machine is not None:
+            oid = getattr(po, 'order_id', None)
+            tick_for_resting = latest_tick.get(po.symbol)
+            resting_feats = state_machine.get_resting_order_features(oid, now, tick_for_resting)
+            # Fill in working_qty_ratio_to_parent
+            target = int(po.total_volume)
+            remaining_qty_resting = resting_feats.get('active_order_remaining_qty', 0)
+            resting_feats['working_qty_ratio_to_parent'] = (
+                remaining_qty_resting / max(target, 1)
+            )
+            state.update(resting_feats)
+        else:
+            state.update({
+                'active_order_exists': 0,
+                'active_order_age_sec': 0.0,
+                'active_order_price': 0.0,
+                'active_order_qty': 0,
+                'active_order_remaining_qty': 0,
+                'active_partial_fill_ratio': 0.0,
+                'active_order_price_offset_ticks': 0.0,
+                'is_still_best': 0,
+                'levels_behind_best': 0,
+                'time_since_last_fill_sec': 0.0,
+                'working_qty_ratio_to_parent': 0.0,
+                'working_qty_ratio_to_depth1': 0.0,
+            })
+
+        # §3f Regime features
+        tail_seconds = 180.0  # default; caller may override via config
+        window_end = min(po.end_time,
+                         trading_date.replace(hour=14, minute=57, second=0, microsecond=0))
+        tail_start = window_end.timestamp() - tail_seconds
+        tail_window_flag = int(now_ts >= tail_start)
+
+        now_min = now.hour * 60 + now.minute
+        pre_lunch_flag  = int(11 * 60 <= now_min < 11 * 60 + 30)
+        post_lunch_flag = int(13 * 60 <= now_min < 13 * 60 + 15)
+        microprice_minus_mid_bp = float((state.get('microprice', mid) - mid) / max(mid, _EPS) * 10000.0)
+
+        state.update({
+            'tail_window_flag':        tail_window_flag,
+            'pre_lunch_flag':          pre_lunch_flag,
+            'post_lunch_flag':         post_lunch_flag,
+            'microprice_minus_mid_bp': microprice_minus_mid_bp,
+        })
+
         return state
 
     # ─── helpers ────────────────────────────────────────────────────────────
@@ -203,64 +280,148 @@ class StateBuilder:
             return max(1.0, (po.end_time - po.start_time).total_seconds())
 
     @staticmethod
-    def _compute_return_features(symbol: str, now: datetime, mid: float,
-                                  recent_trades: list[dict]) -> dict:
-        """
-        Compute rolling price returns and volume features from recent_trades.
-        recent_trades: list of dicts with keys 'trade_time' (datetime),
-                       'price' (float yuan), 'volume' (int), 'direction' (int 1/-1).
-        All windows use only trades with trade_time < now.
-        """
-        windows = [1, 3, 5, 10]
-        ret: dict = {}
+    def _compute_all_trade_features(now_ts: float, mid: float,
+                                     recent_trades: list) -> dict:
+        """Single-pass computation of all trade-derived features (A2+A3+B3)."""
+        # Accumulators — iterate oldest→newest (deque is oldest-first)
+        first_1s = first_3s = first_5s = first_10s = None
+        prices_10s: list = []
+        prices_30s: list = []
 
-        # Collect mids at each window boundary for return computation
-        # We approximate past mid from the trade prices in recent_trades
-        # (The real implementation should keep a mid price history buffer;
-        #  here we degrade gracefully to 0 if history insufficient.)
-        for w in windows:
-            trades_in_w = [
-                t for t in recent_trades
-                if (now - t['trade_time']).total_seconds() <= w
-                and t['trade_time'] < now
-            ]
-            # ret_Xs: mid price return in bp over last Xs
-            # Use earliest trade price in window as proxy for mid at (now-w)
-            if trades_in_w and mid > 0:
-                earliest_price = float(trades_in_w[0].get('price', mid))
-                ret_bp = (mid - earliest_price) / max(earliest_price, _EPS) * 10000.0
+        all_vol_3s = buy_vol_3s = sell_vol_3s = 0
+        all_vol_10s = buy_vol_10s = sell_vol_10s = 0
+        buy_vol_1s = sell_vol_1s = 0
+        buy_vol_5s = sell_vol_5s = 0
+        count_3s = count_5s = 0
+        price_devs_3s: list = []
+
+        for t in recent_trades:
+            tt = t['trade_time']
+            t_ts = tt.timestamp() if hasattr(tt, 'timestamp') else float(tt)
+            if t_ts >= now_ts:
+                continue
+            age = now_ts - t_ts
+            if age > 30:
+                continue
+
+            price     = float(t.get('price', mid))
+            vol       = int(t.get('volume', 0))
+            direction = int(t.get('direction', 0))
+
+            prices_30s.append(price)
+
+            if age <= 10:
+                if first_10s is None:
+                    first_10s = price
+                prices_10s.append(price)
+                all_vol_10s += vol
+                if direction == 1:
+                    buy_vol_10s += vol
+                elif direction == -1:
+                    sell_vol_10s += vol
+
+            if age <= 5:
+                if first_5s is None:
+                    first_5s = price
+                count_5s += 1
+                if direction == 1:
+                    buy_vol_5s += vol
+                elif direction == -1:
+                    sell_vol_5s += vol
+
+            if age <= 3:
+                if first_3s is None:
+                    first_3s = price
+                count_3s += 1
+                all_vol_3s += vol
+                if direction == 1:
+                    buy_vol_3s += vol
+                elif direction == -1:
+                    sell_vol_3s += vol
+                if mid > 0:
+                    price_devs_3s.append((price - mid) / mid * 10000.0)
+
+            if age <= 1:
+                if first_1s is None:
+                    first_1s = price
+                if direction == 1:
+                    buy_vol_1s += vol
+                elif direction == -1:
+                    sell_vol_1s += vol
+
+        # Returns
+        def _ret_bp(first, mid_p):
+            if first and mid_p > 0:
+                return (mid_p - first) / max(first, _EPS) * 10000.0
+            return 0.0
+
+        # Volatility (stdev of bp prices)
+        def _vol_bp(prices, mid_p):
+            n = len(prices)
+            if n < 2 or mid_p <= 0:
+                return 0.0
+            bp = [p / mid_p * 10000.0 for p in prices]
+            mean = sum(bp) / n
+            var  = sum((x - mean) ** 2 for x in bp) / (n - 1)
+            return var ** 0.5
+
+        return {
+            # from _compute_return_features
+            'ret_1s':                  float(_ret_bp(first_1s,  mid)),
+            'ret_3s':                  float(_ret_bp(first_3s,  mid)),
+            'ret_5s':                  float(_ret_bp(first_5s,  mid)),
+            'ret_10s':                 float(_ret_bp(first_10s, mid)),
+            'vol_10s':                 float(_vol_bp(prices_10s, mid)),
+            'vol_30s':                 float(_vol_bp(prices_30s, mid)),
+            'trade_volume_3s':         int(all_vol_3s),
+            'signed_trade_imb_3s':     float((buy_vol_3s - sell_vol_3s) / max(all_vol_3s, 1)),
+            'trade_volume_10s':        int(all_vol_10s),
+            'signed_trade_imb_10s':    float((buy_vol_10s - sell_vol_10s) / max(all_vol_10s, 1)),
+            # from _compute_extended_trade_features
+            'trade_count_3s':          int(count_3s),
+            'trade_count_5s':          int(count_5s),
+            'signed_trade_imb_1s':     float((buy_vol_1s - sell_vol_1s) / max(buy_vol_1s + sell_vol_1s, 1)),
+            'signed_trade_imb_5s':     float((buy_vol_5s - sell_vol_5s) / max(buy_vol_5s + sell_vol_5s, 1)),
+            'avg_trade_price_dev_mid_3s': float(sum(price_devs_3s) / len(price_devs_3s)) if price_devs_3s else 0.0,
+        }
+
+    @staticmethod
+    def _compute_order_flow_features(now_ts: float,
+                                      recent_orders: list) -> dict:
+        """Compute §3d order-flow features from StepOrder events."""
+        cutoff = now_ts - 3.0
+        add_buy = add_sell = cancel_buy = cancel_sell = 0
+
+        for e in recent_orders:
+            ts = e.get('ts')
+            if ts is None:
+                continue
+            ts_epoch = ts.timestamp() if hasattr(ts, 'timestamp') else float(ts)
+            if ts_epoch < cutoff or ts_epoch >= now_ts:
+                continue
+            qty  = int(e.get('qty', 0))
+            side = int(e.get('side', 0))
+            is_add = bool(e.get('is_add', True))
+
+            if is_add:
+                if side == 1:
+                    add_buy += qty
+                elif side == -1:
+                    add_sell += qty
             else:
-                ret_bp = 0.0
-            ret[f'ret_{w}s'] = float(ret_bp)
+                if side == 1:
+                    cancel_buy += qty
+                elif side == -1:
+                    cancel_sell += qty
 
-        # Realized volatility (std of bp returns over window ticks)
-        for w in [10, 30]:
-            trades_in_w = [
-                t for t in recent_trades
-                if (now - t['trade_time']).total_seconds() <= w
-                and t['trade_time'] < now
-            ]
-            prices = [float(t.get('price', mid)) for t in trades_in_w]
-            if len(prices) >= 2 and mid > 0:
-                import statistics
-                bp_prices = [p / mid * 10000.0 for p in prices]
-                vol_bp = statistics.stdev(bp_prices)
-            else:
-                vol_bp = 0.0
-            ret[f'vol_{w}s'] = float(vol_bp)
+        total_add    = add_buy + add_sell
+        total_cancel = cancel_buy + cancel_sell
+        cancel_to_add = total_cancel / (total_add + _EPS)
 
-        # Trade volume and signed imbalance
-        for w in [3, 10]:
-            trades_in_w = [
-                t for t in recent_trades
-                if (now - t['trade_time']).total_seconds() <= w
-                and t['trade_time'] < now
-            ]
-            total_vol  = sum(int(t.get('volume', 0)) for t in trades_in_w)
-            buy_vol    = sum(int(t.get('volume', 0)) for t in trades_in_w if t.get('direction', 0) == 1)
-            sell_vol   = sum(int(t.get('volume', 0)) for t in trades_in_w if t.get('direction', 0) == -1)
-            signed_imb = (buy_vol - sell_vol) / max(total_vol, 1)
-            ret[f'trade_volume_{w}s']       = int(total_vol)
-            ret[f'signed_trade_imb_{w}s']   = float(signed_imb)
-
-        return ret
+        return {
+            'add_buy_volume_3s':      add_buy,
+            'add_sell_volume_3s':     add_sell,
+            'cancel_buy_volume_3s':   cancel_buy,
+            'cancel_sell_volume_3s':  cancel_sell,
+            'cancel_to_add_ratio_3s': float(cancel_to_add),
+        }

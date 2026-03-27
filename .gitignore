@@ -46,3 +46,6 @@ Thumbs.db
 # Adaptive TWAP — generated model files and training datasets (003-adaptive-twap-v1)
 models/*.pkl
 training/datasets/
+
+# results
+results/*

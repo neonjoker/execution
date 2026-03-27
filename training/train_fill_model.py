@@ -25,8 +25,9 @@ sys.path.insert(0, _BASE)
 _LABEL_CLF = 'fill_prob_5s'
 _LABEL_REG = 'fill_ratio_5s'
 _DROP_COLS  = {'trade_date', 'symbol', 'parent_order_id', 'child_order_id',
-               'fill_qty_5s', 'fill_prob_5s', 'fill_ratio_5s', 'is_aggressive',
-               'decision_time', 'action_type'}
+               'fill_qty_5s', 'fill_prob_5s', 'fill_ratio_5s',
+               'fill_qty_10s', 'marketable_fill_proxy_1s', 'marketable_fill_proxy_3s',
+               'is_aggressive', 'decision_time', 'action_type'}
 
 
 def _encode_categoricals(df: pd.DataFrame) -> pd.DataFrame:
@@ -49,20 +50,20 @@ def load_datasets(pattern: str) -> pd.DataFrame:
     return df
 
 
-def date_split(df: pd.DataFrame, train_frac=0.70, valid_frac=0.15):
-    """Temporal date-based split (no shuffle)."""
+def date_split(df: pd.DataFrame, n_valid: int = 2, n_test: int = 2):
+    """Temporal date-based split (no shuffle). Fixed n_valid and n_test days."""
     dates = sorted(df['trade_date'].unique())
     n = len(dates)
-    n_train = max(1, int(n * train_frac))
-    n_valid = max(1, int(n * valid_frac))
+    assert n > n_valid + n_test, f"Not enough dates ({n}) for valid={n_valid} + test={n_test}"
 
-    train_dates = dates[:n_train]
-    valid_dates = dates[n_train:n_train + n_valid]
-    test_dates  = dates[n_train + n_valid:]
+    train_dates = dates[:n - n_valid - n_test]
+    valid_dates = dates[n - n_valid - n_test:n - n_test]
+    test_dates  = dates[n - n_test:]
 
-    if not test_dates:
-        test_dates = valid_dates[-1:]
-        valid_dates = valid_dates[:-1] or train_dates[-1:]
+    def _range(lst): return f"{lst[0]}..{lst[-1]}" if lst else "(none)"
+    print(f"  Date split: train={_range(train_dates)} ({len(train_dates)}d)"
+          f"  valid={_range(valid_dates)} ({len(valid_dates)}d)"
+          f"  test={_range(test_dates)} ({len(test_dates)}d)")
 
     return (
         df[df['trade_date'].isin(train_dates)],
@@ -75,7 +76,8 @@ def get_feature_cols(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c not in _DROP_COLS]
 
 
-def train_fill_model(dataset_glob: str, output_path: str) -> None:
+def train_fill_model(dataset_glob: str, output_path: str,
+                     n_valid: int = 2, n_test: int = 2) -> None:
     from xgboost import XGBClassifier, XGBRegressor
     from sklearn.metrics import roc_auc_score, log_loss, mean_absolute_error, mean_squared_error
     import joblib
@@ -84,7 +86,7 @@ def train_fill_model(dataset_glob: str, output_path: str) -> None:
     df = _encode_categoricals(df)
     df = df.dropna(subset=[_LABEL_CLF, _LABEL_REG])
 
-    train_df, valid_df, test_df = date_split(df)
+    train_df, valid_df, test_df = date_split(df, n_valid=n_valid, n_test=n_test)
     print(f"  Split: train={len(train_df)}, valid={len(valid_df)}, test={len(test_df)}")
 
     feature_cols = get_feature_cols(df)
@@ -93,12 +95,12 @@ def train_fill_model(dataset_glob: str, output_path: str) -> None:
     X_train, y_clf_train, y_reg_train = (
         train_df[feature_cols], train_df[_LABEL_CLF], train_df[_LABEL_REG]
     )
-    X_valid, y_clf_valid, y_reg_valid = (
-        valid_df[feature_cols], valid_df[_LABEL_CLF], valid_df[_LABEL_REG]
-    )
-    X_test, y_clf_test, y_reg_test = (
-        test_df[feature_cols], test_df[_LABEL_CLF], test_df[_LABEL_REG]
-    )
+    X_valid  = valid_df[feature_cols]  if len(valid_df)  else train_df[feature_cols]
+    y_clf_valid = valid_df[_LABEL_CLF] if len(valid_df)  else train_df[_LABEL_CLF]
+    y_reg_valid = valid_df[_LABEL_REG] if len(valid_df)  else train_df[_LABEL_REG]
+    X_test  = test_df[feature_cols]    if len(test_df)   else valid_df[feature_cols] if len(valid_df) else train_df[feature_cols]
+    y_clf_test = test_df[_LABEL_CLF]   if len(test_df)   else y_clf_valid
+    y_reg_test = test_df[_LABEL_REG]   if len(test_df)   else y_reg_valid
 
     # ── Classifier ───────────────────────────────────────────────────────────
     print("[TrainFill] Training XGBClassifier (fill_prob_5s)...")
@@ -143,7 +145,7 @@ def train_fill_model(dataset_glob: str, output_path: str) -> None:
         print(f"  [Test] Expected fill qty by action_type:\n{by_action}")
         if 2 in by_action and 0 in by_action:  # AGGRESSIVE(2) vs PASSIVE_BEST(0)
             if by_action[2] > by_action[0]:
-                print("  [OK] AGGRESSIVE expected fill > PASSIVE_BEST ✓")
+                print("  [OK] AGGRESSIVE expected fill > PASSIVE_BEST")
             else:
                 print("  [WARN] Bucket ordering check failed — model may need more data")
 
@@ -164,6 +166,8 @@ def main():
     parser = argparse.ArgumentParser(description='Train fill model')
     parser.add_argument('--dataset-glob', default='training/datasets/fill_dataset_*.parquet')
     parser.add_argument('--output',       default='models/fill_model_v1.1.pkl')
+    parser.add_argument('--n-valid',      type=int, default=2)
+    parser.add_argument('--n-test',       type=int, default=2)
     args = parser.parse_args()
 
     glob_path   = args.dataset_glob
@@ -173,7 +177,7 @@ def main():
     if not os.path.isabs(output_path):
         output_path = os.path.join(_BASE, output_path)
 
-    train_fill_model(glob_path, output_path)
+    train_fill_model(glob_path, output_path, n_valid=args.n_valid, n_test=args.n_test)
 
 
 if __name__ == '__main__':

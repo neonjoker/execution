@@ -58,34 +58,13 @@ class FillModel:
             return [dict(_ZERO_RESULT) for _ in states]
 
         try:
-            import pandas as pd
+            from models.feature_assembler import states_actions_to_matrix
+            import numpy as np
 
-            rows = []
-            for state, action in zip(states, actions):
-                row = dict(state)
-                row['action_type']            = action.action_type
-                row['order_price']            = float(action.order_price)
-                row['order_qty']              = int(action.order_qty)
-                row['price_minus_bid1_ticks'] = float(action.price_minus_bid1_ticks)
-                row['price_minus_ask1_ticks'] = float(action.price_minus_ask1_ticks)
-                row['wait_horizon_sec']       = int(action.wait_horizon_sec)
-                rows.append(row)
+            mat = states_actions_to_matrix(states, actions, self._feature_cols)
 
-            df = pd.DataFrame(rows)
-            # Encode action_type as int for model
-            action_map = {'PASSIVE_BEST': 0, 'PASSIVE_IMPROVE': 1,
-                          'AGGRESSIVE_CROSS': 2, 'AGGRESSIVE_PLUS': 3}
-            if 'action_type' in df.columns:
-                df['action_type'] = df['action_type'].map(action_map).fillna(0).astype(int)
-
-            # Align to training feature columns
-            missing = set(self._feature_cols) - set(df.columns)
-            for col in missing:
-                df[col] = 0.0
-            df = df[self._feature_cols]
-
-            probs  = self._classifier.predict_proba(df)[:, 1].tolist()
-            ratios = self._regressor.predict(df).clip(0, 1).tolist()
+            probs  = self._classifier.predict_proba(mat)[:, 1].tolist()
+            ratios = self._regressor.predict(mat).clip(0, 1).tolist()
 
             results = []
             for prob, ratio, action in zip(probs, ratios, actions):
