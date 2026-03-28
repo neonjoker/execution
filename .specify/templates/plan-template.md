@@ -31,21 +31,7 @@
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-Verify all gates below before proceeding. Mark each ✅ pass or ❌ fail + explanation.
-
-| Article | Gate | Status |
-|---------|------|--------|
-| I — Baseline-First | Baseline version declared; improvement and measurement method defined | |
-| II — Template | Parent template identified; changed / unchanged modules listed | |
-| III — Eval Plan | Post-run evaluation metrics and comparison baseline defined | |
-| IV — Environment | Execution uses `../optimal_execution/.venv/`; no alternative env assumed | |
-| V — Versioning | New `vX.Y` version and codename assigned; result dir is `results/{version}/` | |
-| VI — Archival | `strategy_{version}.yaml` config snapshot included in archival plan | |
-| VII — README Rules | File lookup priority, subset workflow, and per-process DB isolation respected | |
-| VIII — Future README | No new README additions conflict with this spec | |
-| IX — Benchmark Delta | Primary metric target declared; trade-offs and constraints stated | |
-
-> **Complexity Justification** (fill only if a gate fails and override is needed):
+[Gates determined based on constitution file]
 
 ## Project Structure
 

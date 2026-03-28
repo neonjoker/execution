@@ -150,12 +150,20 @@ class InventoryLedger:
             return
         self._terminal.add(cl_id)
         qty = int(rejected_qty)
-        # If was working, release from live_working
-        if cl_id in self._working:
-            self.live_working_qty = max(0, self.live_working_qty - qty)
-        self.rejected_qty += qty
-        logger.debug("Ledger[%s] on_order_rejected cl=%s qty=%d",
-                     self.parent_order_id, cl_id, qty)
+        total_qty = self._order_qtys.get(cl_id, qty)
+        filled_so_far = self._filled_by_child.get(cl_id, 0)
+        remaining = max(0, total_qty - filled_so_far)
+
+        # A rejected child may already have been moved into cancel_pending via
+        # on_cancel_requested(); release from the correct bucket.
+        if cl_id in self._cancel_requested:
+            self.cancel_pending_qty = max(0, self.cancel_pending_qty - remaining)
+        elif cl_id in self._working:
+            self.live_working_qty = max(0, self.live_working_qty - remaining)
+
+        self.rejected_qty += remaining
+        logger.debug("Ledger[%s] on_order_rejected cl=%s remaining=%d",
+                     self.parent_order_id, cl_id, remaining)
 
     def summary(self) -> dict:
         """Return dict with all five ledger fields for logging."""

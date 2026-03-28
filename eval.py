@@ -20,6 +20,7 @@ from typing import List, Dict
 
 BASE_DIR     = os.path.dirname(os.path.realpath(__file__))
 OPT_CFG_DIR  = os.path.join(BASE_DIR, '..', 'optimal_execution', 'config')
+FULL_COMPLETION = 1.0
 
 
 def _results_dir(version: str) -> str:
@@ -61,15 +62,24 @@ def load_tca_benchmarks(date_str: str, version: str = '') -> Dict[str, dict]:
         return yaml.safe_load(f) or {}
 
 
+def _is_fully_completed(result: dict) -> bool:
+    completion = result.get('completion', 0)
+    return bool(np.isclose(completion, FULL_COMPLETION) or completion >= FULL_COMPLETION)
+
+
+def _fully_completed_results(results: List[dict]) -> List[dict]:
+    return [r for r in results if _is_fully_completed(r)]
+
+
 def evaluate(results: List[dict], label: str = '') -> dict:
     """Print TWAP/VWAP saving metrics. Returns metrics dict."""
     if not results:
         print(f"[Eval] No results{' for ' + label if label else ''}")
         return {}
 
-    completed = [r for r in results if r.get('completion', 0) > 0.5]
+    completed = _fully_completed_results(results)
     if not completed:
-        print("[Eval] No orders with >50% completion")
+        print("[Eval] No fully completed orders (completion=100%)")
         return {}
 
     twap_s = [r['twap_saving_bp'] for r in completed]
@@ -87,7 +97,7 @@ def evaluate(results: List[dict], label: str = '') -> dict:
     print(f"{title:=^70}")
     print(f"{'=' * 70}")
     print(f"Total orders: {len(results)}  "
-          f"Completed (>50%): {len(completed)} "
+          f"Fully completed (100%): {len(completed)} "
           f"(buy={len(buy_r)}, sell={len(sell_r)})")
     print(f"Avg completion: {np.mean(comps):.1%}")
     print(f"\nAGGREGATE ({len(completed)} orders):")
@@ -128,7 +138,7 @@ def compare_tca(results: List[dict], date_str: str, version: str = '') -> dict:
     if not tca:
         return {}
 
-    completed = [r for r in results if r.get('completion', 0) > 0.5]
+    completed = _fully_completed_results(results)
     comparisons = []
     for r in completed:
         bench = tca.get(r['order_id'])
@@ -243,7 +253,7 @@ def main():
                     if r:
                         tca = load_tca_benchmarks(date, version=version)
                         if tca:
-                            completed = [x for x in r if x.get('completion', 0) > 0.5]
+                            completed = _fully_completed_results(r)
                             for item in completed:
                                 bench = tca.get(item['order_id'])
                                 if bench is None:
