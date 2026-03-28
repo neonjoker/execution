@@ -49,3 +49,9 @@ training/datasets/
 
 # results
 results/*
+
+# Ignore ai agents
+.codex/
+.agents/
+.claude/
+.specify/
