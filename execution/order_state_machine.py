@@ -40,6 +40,7 @@ class ChildOrderInfo:
     working_ts: Optional[datetime] = None
     cancel_request_ts: Optional[datetime] = None
     terminal_ts: Optional[datetime] = None
+    last_fill_ts: Optional[datetime] = None
 
     @property
     def remaining_qty(self) -> int:
@@ -92,6 +93,7 @@ class OrderStateMachine:
         if info is None or info.state == ChildOrderState.TERMINAL:
             return False
         info.cum_child_fill_qty += int(fill_qty)
+        info.last_fill_ts = ts
         if info.cum_child_fill_qty >= info.confirmed_working_qty:
             info.state = ChildOrderState.TERMINAL
             info.terminal_reason = 'filled'
@@ -142,6 +144,7 @@ class OrderStateMachine:
             'working_ts':             info.working_ts,
             'cancel_request_ts':      info.cancel_request_ts,
             'terminal_ts':            info.terminal_ts,
+            'last_fill_ts':           info.last_fill_ts,
             'terminal_reason':        info.terminal_reason,
             'order_price':            info.order_price,
         }
@@ -157,7 +160,7 @@ class OrderStateMachine:
         ]
 
     def get_resting_order_features(self, parent_order_id: str,
-                                    now: datetime, tick: dict) -> dict:
+                                    now: datetime, tick: dict, side: int = 1) -> dict:
         """
         Compute resting-order feature dict (data-model.md §3e).
         Returns dict with all active_order_* fields.
@@ -192,6 +195,7 @@ class OrderStateMachine:
         ask_prices = tick.get('ask_price', []) if tick else []
         bid1 = float(bid_prices[0]) / 10000.0 if bid_prices else 0.0
         ask1 = float(ask_prices[0]) / 10000.0 if ask_prices else 0.0
+        bid1s = tick.get('bid_vol', [0])[0] if tick and tick.get('bid_vol') else 0
         ask1s = tick.get('ask_vol', [0])[0] if tick and tick.get('ask_vol') else 0
         _TICK = 0.01
 
@@ -200,25 +204,41 @@ class OrderStateMachine:
         requested_qty = order.get('requested_qty', 0)
         cum_fill = order.get('cum_child_fill_qty', 0)
 
-        # Price offset from bid1 (for buy orders; negative = passive)
+        # Price offset from same-side best level.
         price_offset_ticks = 0.0
-        if bid1 > 0 and _TICK > 0:
-            price_offset_ticks = (order_price - bid1) / _TICK
+        same_best = bid1 if int(side) == 1 else ask1
+        same_depth1 = bid1s if int(side) == 1 else ask1s
+        if same_best > 0 and _TICK > 0:
+            if int(side) == 1:
+                price_offset_ticks = (order_price - same_best) / _TICK
+            else:
+                price_offset_ticks = (same_best - order_price) / _TICK
 
-        # is_still_best: 1 if price == bid1 (buy) or ask1 (sell)
-        # We check against bid1 as a proxy (caller should adjust for side)
+        # is_still_best: 1 if price matches same-side top of book.
         is_still_best = 0
         levels_behind = 0
-        if bid1 > 0:
-            if abs(order_price - bid1) < _TICK / 2:
+        if same_best > 0:
+            if abs(order_price - same_best) < _TICK / 2:
                 is_still_best = 1
             else:
-                diff = bid1 - order_price
+                diff = (same_best - order_price) if int(side) == 1 else (order_price - same_best)
                 if diff > 0:
                     levels_behind = max(0, int(round(diff / _TICK)))
 
         partial_fill_ratio = cum_fill / max(requested_qty, 1)
-        time_since_fill = age_sec  # no fill time tracking, use age
+        last_fill_ts = order.get('last_fill_ts')
+        if last_fill_ts is not None:
+            time_since_fill = max(0.0, (now - last_fill_ts).total_seconds())
+        else:
+            time_since_fill = age_sec
+
+        stale_score = 0.0
+        if age_sec > 0:
+            stale_score += min(1.0, age_sec / 30.0) * 0.5
+        stale_score += min(1.0, max(0, levels_behind) / 3.0) * 0.35
+        stale_score += (0.15 if not is_still_best else 0.0)
+
+        lost_priority_score = min(1.0, max(0, levels_behind) / 5.0)
 
         return {
             'active_order_exists':             1,
@@ -232,5 +252,7 @@ class OrderStateMachine:
             'levels_behind_best':              int(levels_behind),
             'time_since_last_fill_sec':        float(time_since_fill),
             'working_qty_ratio_to_parent':     0.0,  # filled in by StateBuilder
-            'working_qty_ratio_to_depth1':     float(remaining_qty / max(ask1s, 1)),
+            'working_qty_ratio_to_depth1':     float(remaining_qty / max(same_depth1, 1)),
+            'active_order_stale_score':        float(stale_score),
+            'active_order_lost_priority_score': float(lost_priority_score),
         }

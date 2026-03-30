@@ -450,7 +450,7 @@ def build_date(date_str: str, output_template: str, results_dir: str = None,
     _pq_writer = None
     _total_rows = 0
 
-    _results_dir = results_dir if results_dir else os.path.join(_BASE, 'results', 'v1.1')
+    _results_dir = results_dir if results_dir else os.path.join(_BASE, 'results', 'v1.3')
     try:
         child_orders_path = os.path.join(_results_dir,
                                          f'child_orders_{date_str}.parquet')
@@ -571,6 +571,14 @@ def build_date(date_str: str, output_template: str, results_dir: str = None,
                             'symbol':          symbol,
                             'parent_order_id': child.parent_order_id,
                             'child_order_id':  child.cl_id,
+                            'submit_ts':       submit_ts,
+                            'dataset_version': 'new_order_fill_v3',
+                            'source_results_dir': _results_dir,
+                            'order_qty':       int(child.volume),
+                            'order_price':     float(child.price),
+                            'action_type':     'PLACE_PASSIVE_BEST',
+                            'is_passive':      1,
+                            'is_cross':        0,
                         }
                         row.update(state)
                         row.update(labels)
@@ -612,7 +620,7 @@ def main():
     parser = argparse.ArgumentParser(description='Build new_order_fill_v2 dataset')
     parser.add_argument('--dates',             required=True, help='Comma-separated dates YYYYMMDD')
     parser.add_argument('--workers',           type=int, default=4)
-    parser.add_argument('--output',            default='training/datasets/new_order_fill_v2_{date}.parquet')
+    parser.add_argument('--output',            default='training/datasets/new_order_fill_v3_{date}.parquet')
     parser.add_argument('--results-dir',       default=None, help='Results directory containing child_orders parquets')
     parser.add_argument('--symbol-batch-size', type=int, default=20,
                         help='Number of symbols to process per HDB batch (default: 20)')

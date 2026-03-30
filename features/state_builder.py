@@ -14,6 +14,9 @@ from __future__ import annotations
 from datetime import datetime, date
 from typing import Optional
 
+from features.regime_builder import RegimeBuilder
+from features.working_order_builder import WorkingOrderBuilder
+
 
 _EPS = 1e-8
 
@@ -85,6 +88,12 @@ class StateBuilder:
         schedule_gap_ratio = schedule_gap_qty / max(target_qty, 1)
 
         remaining_rate = remaining_qty / max(remaining_sec, 1.0)
+        required_rate_to_complete = remaining_rate
+        recent_fill_qty_10s = 0
+        # We do not have reliable recent child-fill flow here; neutral default avoids
+        # treating every observation as a repair shortfall.
+        recent_fill_progress_ratio = 1.0
+        high_pressure_flag = 0
 
         state.update({
             'side':                int(po.side),
@@ -99,6 +108,11 @@ class StateBuilder:
             'schedule_gap_qty':    int(schedule_gap_qty),
             'schedule_gap_ratio':  float(schedule_gap_ratio),
             'remaining_rate':      float(remaining_rate),
+            'remaining_trading_sec': float(remaining_sec),
+            'required_rate_to_complete': float(required_rate_to_complete),
+            'recent_fill_qty_10s': int(recent_fill_qty_10s),
+            'recent_fill_progress_ratio': float(recent_fill_progress_ratio),
+            'high_pressure_flag': int(high_pressure_flag),
         })
 
         # ── 2. Order book state ──────────────────────────────────────────────
@@ -224,12 +238,12 @@ class StateBuilder:
         if state_machine is not None:
             oid = getattr(po, 'order_id', None)
             tick_for_resting = latest_tick.get(po.symbol)
-            resting_feats = state_machine.get_resting_order_features(oid, now, tick_for_resting)
+            resting_feats = WorkingOrderBuilder.build(
+                oid, state_machine, now, tick_for_resting, target_qty=target_qty, side=int(po.side))
             # Fill in working_qty_ratio_to_parent
-            target = int(po.total_volume)
             remaining_qty_resting = resting_feats.get('active_order_remaining_qty', 0)
             resting_feats['working_qty_ratio_to_parent'] = (
-                remaining_qty_resting / max(target, 1)
+                remaining_qty_resting / max(target_qty, 1)
             )
             state.update(resting_feats)
         else:
@@ -246,6 +260,8 @@ class StateBuilder:
                 'time_since_last_fill_sec': 0.0,
                 'working_qty_ratio_to_parent': 0.0,
                 'working_qty_ratio_to_depth1': 0.0,
+                'active_order_stale_score': 0.0,
+                'active_order_lost_priority_score': 0.0,
             })
 
         # §3f Regime features
@@ -266,6 +282,37 @@ class StateBuilder:
             'post_lunch_flag':         post_lunch_flag,
             'microprice_minus_mid_bp': microprice_minus_mid_bp,
         })
+
+        state.update(RegimeBuilder.build(state))
+
+        # v1.3 refine derived pressure / keep hints after all components are available
+        if state.get('active_order_exists', 0):
+            stale_score = float(state.get('active_order_stale_score', 0.0))
+            lost_priority = float(state.get('active_order_lost_priority_score', 0.0))
+            state['keep_value_hint'] = max(
+                0.0,
+                1.0 - stale_score - lost_priority * 0.5 - max(0.0, -schedule_gap_ratio)
+            )
+        else:
+            state['keep_value_hint'] = 0.0
+        repair_activation_time_ratio = 0.82
+        state['high_pressure_flag'] = int(
+            (
+                time_ratio >= repair_activation_time_ratio
+                and schedule_gap_ratio <= -0.08
+            )
+            or (
+                state['tail_window_flag']
+                and schedule_gap_ratio <= -0.03
+                and remaining_qty > 0
+            )
+            or (
+                time_ratio >= repair_activation_time_ratio
+                and state.get('active_order_exists', 0)
+                and state.get('active_order_stale_score', 0.0) >= 0.9
+                and schedule_gap_ratio <= -0.02
+            )
+        )
 
         return state
 

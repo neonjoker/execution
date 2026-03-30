@@ -17,6 +17,7 @@ import sys
 import glob
 import argparse
 import logging
+import gc
 
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _BASE)
@@ -27,6 +28,25 @@ _EXCLUDE_COLS = {
     'trade_date', 'symbol', 'parent_order_id', 'child_order_id', 'observation_ts',
     'keep_fill_prob_3s', 'keep_fill_qty_3s', 'keep_fill_prob_5s', 'keep_fill_qty_5s',
 }
+
+
+def _numeric_feature_columns(df):
+    cols = []
+    dropped = []
+    import pandas as pd
+    import numpy as np
+    for c in df.columns:
+        if c in _EXCLUDE_COLS:
+            continue
+        dtype = df[c].dtype
+        if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_numeric_dtype(dtype):
+            cols.append(c)
+        else:
+            dropped.append(f"{c}:{dtype}")
+    if dropped:
+        logger.info("Dropping non-numeric resting_keep features (%d): %s%s",
+                    len(dropped), ", ".join(dropped[:10]), "..." if len(dropped) > 10 else "")
+    return cols
 
 
 def main():
@@ -57,6 +77,8 @@ def main():
         if args.sample_frac < 1.0:
             _df = _df.sample(frac=args.sample_frac, random_state=42)
         dfs.append(_df)
+        del _df
+        gc.collect()
     df = pd.concat(dfs, ignore_index=True)
     print(f"Loaded {len(df)} rows from {len(files)} files")
 
@@ -66,10 +88,15 @@ def main():
     train_end = int(n * 0.7)
     val_end   = int(n * 0.85)
 
-    feature_cols = [c for c in df.columns if c not in _EXCLUDE_COLS]
-    X_train = df.iloc[:train_end][feature_cols].fillna(0.0)
-    X_val   = df.iloc[train_end:val_end][feature_cols].fillna(0.0)
-    X_test  = df.iloc[val_end:][feature_cols].fillna(0.0)
+    feature_cols = _numeric_feature_columns(df)
+    X = df[feature_cols].copy()
+    for col in feature_cols:
+        if X[col].dtype == bool:
+            X[col] = X[col].astype('int8')
+    X = X.fillna(0.0)
+    X_train = X.iloc[:train_end]
+    X_val   = X.iloc[train_end:val_end]
+    X_test  = X.iloc[val_end:]
 
     y_prob_5s_train = (df.iloc[:train_end]['keep_fill_prob_5s'] > 0).astype(int)
     y_qty_5s_train  = df.iloc[:train_end]['keep_fill_qty_5s'].fillna(0.0)

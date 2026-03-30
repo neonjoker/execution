@@ -39,6 +39,28 @@ def _encode_categoricals(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _coerce_model_features(df: pd.DataFrame, feature_cols: list[str]) -> tuple[pd.DataFrame, list[str]]:
+    """Keep only numeric/bool features so XGBoost and runtime inference stay aligned."""
+    keep_cols: list[str] = []
+    dropped: list[str] = []
+    for col in feature_cols:
+        dtype = df[col].dtype
+        if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_numeric_dtype(dtype):
+            keep_cols.append(col)
+        else:
+            dropped.append(f"{col}:{dtype}")
+    if dropped:
+        preview = ', '.join(dropped[:10])
+        suffix = '...' if len(dropped) > 10 else ''
+        print(f"  Dropping non-numeric feature columns ({len(dropped)}): {preview}{suffix}")
+    coerced = df[keep_cols].copy()
+    for col in keep_cols:
+        if pd.api.types.is_bool_dtype(coerced[col].dtype):
+            coerced[col] = coerced[col].astype(np.int8)
+    coerced = coerced.fillna(0.0)
+    return coerced, keep_cols
+
+
 def load_datasets(pattern: str) -> pd.DataFrame:
     files = sorted(glob.glob(pattern))
     if not files:
@@ -92,13 +114,14 @@ def train_fill_model(dataset_glob: str, output_path: str,
     feature_cols = get_feature_cols(df)
     print(f"  Feature columns ({len(feature_cols)}): {feature_cols[:10]}...")
 
-    X_train, y_clf_train, y_reg_train = (
-        train_df[feature_cols], train_df[_LABEL_CLF], train_df[_LABEL_REG]
-    )
-    X_valid  = valid_df[feature_cols]  if len(valid_df)  else train_df[feature_cols]
+    X_all, feature_cols = _coerce_model_features(df, feature_cols)
+    X_train = X_all.loc[train_df.index]
+    y_clf_train = train_df[_LABEL_CLF]
+    y_reg_train = train_df[_LABEL_REG]
+    X_valid  = X_all.loc[valid_df.index] if len(valid_df) else X_train
     y_clf_valid = valid_df[_LABEL_CLF] if len(valid_df)  else train_df[_LABEL_CLF]
     y_reg_valid = valid_df[_LABEL_REG] if len(valid_df)  else train_df[_LABEL_REG]
-    X_test  = test_df[feature_cols]    if len(test_df)   else valid_df[feature_cols] if len(valid_df) else train_df[feature_cols]
+    X_test  = X_all.loc[test_df.index] if len(test_df) else X_valid
     y_clf_test = test_df[_LABEL_CLF]   if len(test_df)   else y_clf_valid
     y_reg_test = test_df[_LABEL_REG]   if len(test_df)   else y_reg_valid
 

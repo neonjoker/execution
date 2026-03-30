@@ -1,7 +1,7 @@
 # TWAP Execution Strategy — Configuration
 
 # Version — determines output subdirectory: results/{version}/
-version: v1.2
+version: v1.3_stoploss
 
 # Engine
 account_id: 77869
@@ -32,10 +32,11 @@ adaptive:
   enabled: true                     # adaptive_mode switch
 
   # Model paths (relative to repo root)
-  fill_model_path: models/fill_model_v1.2.pkl
+  fill_model_path: models/fill_model_v1.3.pkl
   drift_model_path: models/drift_model_v1.1.pkl
-  resting_keep_model_path: models/resting_keep_model_v1.2.pkl
-  toxicity_model_path: models/toxicity_model_v1.2.pkl
+  resting_keep_model_path: models/resting_keep_model_v1.3.pkl
+  toxicity_model_path: models/toxicity_model_v1.3.pkl
+  institution_policy_model_path: models/institution_policy_prior_v1.3.pkl
 
   # Fill prediction
   fill_horizon_sec: 5
@@ -78,8 +79,41 @@ adaptive:
   churn_penalty: 0.3
   wait_score: 0.0
   cancel_cost: 0.1
+  institution_prior_weight: 0.12
+  institution_size_prior_weight: 0.08
+  institution_top_action_bonus: 0.03
+  institution_prior_repair_weight: 0.0
+  institution_size_prior_repair_weight: 0.0
+  institution_top_action_repair_bonus: 0.0
+  repair_mode_threshold: 0.8
+  repair_activation_time_ratio: 0.82
+  repair_force_time_ratio: 0.92
+  repair_schedule_gap_threshold: -0.08
+  repair_required_rate_threshold: 15.0
+  repair_tail_time_ratio: 0.85
+  repair_wait_penalty: 0.1
+  repair_keep_penalty: 0.05
+  repair_passive_bonus: 0.05
+  repair_cross_bonus: 0.08
+  reprice_age_threshold_sec: 45
+  reprice_keep_prob_floor: 0.1
+  reprice_trigger_threshold: 0.85
+  reprice_trigger_bonus: 0.08
+  cross_trigger_threshold: 0.95
+  cross_toxicity_threshold_bp: 3.0
+  cross_tail_time_ratio: 0.95
+  cross_keep_value_ceiling: 0.02
+  cross_trigger_bonus: 0.12
+  repeat_reprice_penalty: 0.05
+  repeat_cross_penalty: 0.1
+  forced_reprice_strength_threshold: 0.95
+  forced_cross_strength_threshold: 1.0
+  forced_reprice_stale_score_threshold: 0.7
+  forced_reprice_time_ratio_threshold: 0.92
 
   # Decision log
   decision_log_enabled: true
   decision_log_flush_every: 100
-  decision_log_include_candidates: false   # set true only when debugging action selection
+  # Keep summary-level replay fields by default; candidate action details are verbose
+  # and are only needed for focused debugging.
+  decision_log_include_candidates: false

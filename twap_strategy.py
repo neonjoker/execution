@@ -51,9 +51,11 @@ try:
     from features.market_event_builder import MarketEventBuilder as _MarketEventBuilder
     from models.resting_keep_model import RestingOrderKeepModel as _RestingKeepModel
     from models.toxicity_model import ToxicityModel as _ToxicityModel
+    from models.institution_policy_prior import InstitutionPolicyPrior as _InstitutionPolicyPrior
 except ImportError:
     _InventoryLedger = _OrderStateMachine = _SafetyChecks = None
     _MarketEventBuilder = _RestingKeepModel = _ToxicityModel = None
+    _InstitutionPolicyPrior = None
 
 # ---------------------------------------------------------------------------
 # DLL bootstrap — must happen before any hft_py import
@@ -349,10 +351,22 @@ class TwapStrategy(BaseStrategy):
                     else:
                         print(f"[Adaptive] ToxicityModel loaded from {_tox_path}")
 
+                _inst_prior = None
+                if _InstitutionPolicyPrior is not None:
+                    _inst_path = os.path.join(
+                        self._base_dir,
+                        _adap_cfg.get('institution_policy_model_path', 'models/institution_policy_prior_v1.3.pkl'))
+                    _inst_prior = _InstitutionPolicyPrior(_inst_path)
+                    if not _inst_prior.is_loaded:
+                        print("[Adaptive] WARNING: InstitutionPolicyPrior not loaded, using neutral prior")
+                    else:
+                        print(f"[Adaptive] InstitutionPolicyPrior loaded from {_inst_path}")
+
                 self._scorer = _ActionScorer(
                     _adap_cfg, _fill_model, _drift_model,
                     resting_keep_model=_keep_model,
                     toxicity_model=_tox_model,
+                    institution_policy_prior=_inst_prior,
                 )
                 _log_enabled = bool(_adap_cfg.get('decision_log_enabled', True))
                 if _log_enabled:
@@ -725,6 +739,7 @@ class TwapStrategy(BaseStrategy):
                 orders_batch = []
                 for oid, (po, state, vol) in self._pending_decisions.items():
                     ledger = self._ledgers.get(oid)
+                    blocked = {}
                     # v1.2: use generate_unified if ledger+state_machine available
                     if ledger is not None and self._state_machine is not None:
                         cands = self._action_generator.generate_unified(
@@ -739,15 +754,21 @@ class TwapStrategy(BaseStrategy):
                     else:
                         cands = self._action_generator.generate(state, po, vol, _adap_cfg)
                         ledger_summary = {}
-                    orders_batch.append((oid, po, state, cands, ledger_summary))
+                    orders_batch.append((oid, po, state, cands, ledger_summary, blocked))
 
                 scored = self._scorer.score_and_select_batch(orders_batch, now=now)
-                for oid, action, _ in scored:
+                for oid, action, score_details in scored:
                     if action is None:
                         continue
                     po = self.parent_orders.get(oid)
                     if po is None:
                         continue
+                    prior_info = score_details.get('prior_info', {}) if isinstance(score_details, dict) else {}
+                    if getattr(action, 'order_qty', 0) > 0:
+                        size_ratio = float(prior_info.get('size_prior_ratio', 0.0))
+                        if size_ratio > 0.0:
+                            bounded_ratio = max(0.75, min(1.50, size_ratio))
+                            action.order_qty = int(round(action.order_qty * bounded_ratio))
                     # Dispatch via _execute_action (v1.2) or direct placement (v1.1)
                     ledger = self._ledgers.get(oid)
                     if ledger is not None and self._state_machine is not None:
@@ -849,6 +870,23 @@ class TwapStrategy(BaseStrategy):
         Cancel stale orders (撤单), then place new order if TWAP target not met (追单).
         Returns (cancellations, order_or_None).
         """
+        # 0. Execute queued reprice after cancel confirmation
+        pending_reprice = self._pending_reprice.get(oid)
+        ledger = self._ledgers.get(oid)
+        if pending_reprice is not None and ledger is not None and ledger.cancel_pending_qty <= 0:
+            lot = po.lot_size()
+            qty = pending_reprice.order_qty
+            if _SafetyChecks is not None:
+                qty = _SafetyChecks.clip_order_qty(qty, ledger, lot)
+            if qty >= lot:
+                price = int(round(pending_reprice.order_price * 10000))
+                order = self._prepare_child_order(oid, po, qty, price, now)
+                self._pending_reprice.pop(oid, None)
+                if order is not None:
+                    return [], order
+            else:
+                self._pending_reprice.pop(oid, None)
+
         # 1. Cancel stale orders (撤单) — price-aware
         cancels = self._collect_stale_cancels(oid, po, now,
                                               timeout_sec=self._cancel_sec,
@@ -903,6 +941,11 @@ class TwapStrategy(BaseStrategy):
                 if price is None:
                     return cancels, None
                 return cancels, self._prepare_child_order(oid, po, vol, price, now)
+            try:
+                from strategy.execution_mode import classify_execution_mode
+                state.update(classify_execution_mode(state, _adap_cfg))
+            except Exception:
+                pass
             self._pending_decisions[oid] = (po, state, vol)
             return cancels, None   # actual order emitted in batch
 

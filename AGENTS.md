@@ -1,4 +1,4 @@
-# Repository Guidelines
+﻿# Repository Guidelines
 
 ## 0. Project Overview
 
@@ -301,10 +301,9 @@ Correctness > reproducibility > observability > performance > convenience
 
 
 ## Recent Changes
+- 005-adaptive-twap-v13: Added Python 3.x matching `../optimal_execution/.venv/` + numpy, pandas, XGBoost, joblib, PyYAML; `hdb` / `hft_py` via the existing venv; existing backtest engine and monitor client
 - 004-adaptive-twap-v12: Implemented v1.2 Ledger — InventoryLedger + OrderStateMachine + SafetyChecks (execution/ package), unified action space (generate_unified), MarketEventBuilder, RestingOrderKeepModel, ToxicityModel, extended StateBuilder, v1.2 validate_decision_log with safety report
 - 004-adaptive-twap-v12: Added Python 3.x matching `../optimal_execution/.venv/` + XGBoost, pandas, numpy, joblib, PyYAML — all in venv; `hft_py` (HDB access), `hdb` module via venv
-- 003-adaptive-twap-v1: Added Python 3.x (matching `../optimal_execution/.venv/`) + XGBoost, pandas, numpy, joblib, PyYAML — all present in the venv; `hdb` module available via `optimal_execution/.venv/`
-- 003-adaptive-twap-v1: Added Python 3.x + XGBoost, pandas, numpy, joblib — adaptive Fill/Drift models for TWAP action scoring
 
 
 <!-- MANUAL ADDITIONS START -->

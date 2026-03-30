@@ -177,6 +177,36 @@ class MarketEventBuilder:
                 events.append({'ts': e['ts'], 'side': e['side'], 'qty': e['qty'], 'is_add': False})
         return events
 
+    def get_trade_features(self, symbol: str, now: datetime, window_sec: int = 10) -> dict:
+        """Return rolling trade-flow aggregates for reuse by runtime and offline tooling."""
+        cutoff = now - timedelta(seconds=window_sec)
+        buy_qty = 0
+        sell_qty = 0
+        trade_count = 0
+        for e in self._step_trades.get(symbol, []):
+            if e['ts'] < cutoff or e['ts'] >= now:
+                continue
+            trade_count += 1
+            if e['direction'] == 1:
+                buy_qty += e['qty']
+            elif e['direction'] == -1:
+                sell_qty += e['qty']
+        total_qty = buy_qty + sell_qty
+        return {
+            f'trade_volume_{window_sec}s': int(total_qty),
+            f'buy_trade_volume_{window_sec}s': int(buy_qty),
+            f'sell_trade_volume_{window_sec}s': int(sell_qty),
+            f'trade_count_{window_sec}s': int(trade_count),
+            f'signed_trade_imb_{window_sec}s': float((buy_qty - sell_qty) / (total_qty + _EPS)),
+        }
+
+    def get_event_snapshot(self, symbol: str, now: datetime) -> dict:
+        """Combined order/trade cache snapshot used by v1.3 diagnostics."""
+        snapshot = self.get_features(symbol, now)
+        snapshot.update(self.get_trade_features(symbol, now, window_sec=10))
+        snapshot['recent_order_events'] = len(self.get_order_events(symbol, now))
+        return snapshot
+
     # ── Session reset ─────────────────────────────────────────────────────────
 
     def _maybe_reset(self, symbol: str, ts: datetime) -> None:

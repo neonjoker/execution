@@ -631,6 +631,8 @@ def build_date(date_str: str, output_template: str,
                                 'symbol':          symbol,
                                 'parent_order_id': oid,
                                 'decision_ts':     sec_to_datetime(obs_sec_val, trading_date),
+                                'dataset_version': 'toxicity_v3',
+                                'sample_interval_sec': 3.0,
                             }
                             row.update(state)
                             row.update(labels)
@@ -670,7 +672,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dates',             required=True)
     parser.add_argument('--workers',           type=int, default=4)
-    parser.add_argument('--output',            default='training/datasets/toxicity_v2_{date}.parquet')
+    parser.add_argument('--output',            default='training/datasets/toxicity_v3_{date}.parquet')
     parser.add_argument('--symbol-batch-size', type=int, default=20,
                         help='Number of symbols to process per HDB batch (default: 1000)')
     args = parser.parse_args()

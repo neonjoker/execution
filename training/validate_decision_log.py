@@ -248,6 +248,78 @@ def check_event_stream_coverage(records: list[dict]) -> dict:
     }
 
 
+def check_v13_field_completeness(records: list[dict]) -> dict:
+    """Check mode/trigger/prior fields required by v1.3."""
+    required_fields = [
+        'execution_mode', 'repair_mode_reason',
+        'reprice_trigger_flag', 'reprice_trigger_reason', 'reprice_trigger_strength',
+        'cross_trigger_flag', 'cross_trigger_reason', 'cross_trigger_strength',
+        'institution_action_prior', 'institution_size_prior',
+        'base_score', 'mode_bonus', 'trigger_bonus', 'institution_prior_bonus',
+        'extra_penalty', 'final_score',
+    ]
+    adaptive_rows = 0
+    missing_rows = 0
+    for rec in records:
+        if rec.get('chosen_action') is None and not rec.get('candidate_actions'):
+            continue
+        adaptive_rows += 1
+        if any(field not in rec for field in required_fields):
+            missing_rows += 1
+    coverage = 1.0 - (missing_rows / max(adaptive_rows, 1))
+    return {
+        'adaptive_rows': adaptive_rows,
+        'missing_rows': missing_rows,
+        'coverage': round(coverage, 4),
+        'pass': coverage >= 0.95 if adaptive_rows > 0 else True,
+    }
+
+
+def check_block_reason_completeness(records: list[dict]) -> dict:
+    relevant_rows = 0
+    failures = 0
+    for rec in records:
+        blocked = rec.get('blocked_actions', [])
+        if not blocked:
+            continue
+        relevant_rows += 1
+        reasons = rec.get('block_reasons', {})
+        if any(b not in reasons for b in blocked):
+            failures += 1
+    coverage = 1.0 - (failures / max(relevant_rows, 1))
+    return {
+        'rows_with_blocked_actions': relevant_rows,
+        'rows_missing_reasons': failures,
+        'coverage': round(coverage, 4),
+        'pass': coverage >= 0.95 if relevant_rows > 0 else True,
+    }
+
+
+def check_institution_prior_alignment(records: list[dict]) -> dict:
+    total = 0
+    aligned = 0
+    present = 0
+    for rec in records:
+        prior = rec.get('institution_action_prior', {})
+        chosen = rec.get('chosen_action')
+        if not isinstance(prior, dict) or not prior:
+            continue
+        present += 1
+        ranked = sorted(prior.items(), key=lambda kv: kv[1], reverse=True)
+        top3 = {name for name, _ in ranked[:3]}
+        if chosen:
+            total += 1
+            if chosen in top3:
+                aligned += 1
+    rate = aligned / max(total, 1)
+    return {
+        'rows_with_prior': present,
+        'rows_with_choice': total,
+        'top3_alignment_rate': round(rate, 4),
+        'pass': present > 0 and rate >= 0.125,
+    }
+
+
 # ─── v1.1 compatibility checks ────────────────────────────────────────────────
 
 def validate_v11_checks(records: list[dict], adap_cfg: dict) -> tuple[list[str], list[dict], dict, dict]:
@@ -301,7 +373,7 @@ def validate_v11_checks(records: list[dict], adap_cfg: dict) -> tuple[list[str],
 
 # ─── Main validation ──────────────────────────────────────────────────────────
 
-def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
+def validate_decision_log(date: str, results_dir: str, safety_only: bool = False) -> tuple[bool, dict]:
     """
     Returns (overall_pass, report_dict).
     """
@@ -311,6 +383,7 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
         return False, {}
 
     records = []
+    malformed_count = 0
     with open(log_path, encoding='utf-8') as fh:
         for i, line in enumerate(fh):
             line = line.strip()
@@ -319,8 +392,8 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
             try:
                 records.append(json.loads(line))
             except json.JSONDecodeError as e:
+                malformed_count += 1
                 print(f"[FAIL] JSON parse error at line {i+1}: {e}")
-                return False, {}
 
     if not records:
         print(f"[FAIL] Decision log is empty: {log_path}")
@@ -353,9 +426,10 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
                 'pass': ledger_result['violations'].get('SC-003_negative_working_or_pending', 0) == 0,
             },
             'SC-004_completion_rate_over_1': {
-                'violations': completion_result['violations'],
+                'violations': completion_result['violations'] + malformed_count,
                 'offenders': completion_result.get('offenders', []),
-                'pass': completion_result['violations'] == 0,
+                'malformed_lines': malformed_count,
+                'pass': completion_result['violations'] == 0 and malformed_count == 0,
             },
         }
         safety_violations = sum(v.get('violations', 0) for v in safety_tier.values())
@@ -382,24 +456,32 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
 
     # ── v1.2 behaviour tier ───────────────────────────────────────────────────
     behaviour_tier = {}
+    behaviour_pass = True
     if is_v12:
-        dist_result   = check_action_distribution(records)
-        kc_result     = check_keep_cancel_rate(records)
-        reprice_result = check_reprice_rate_vs_best(records)
-        evstream_result = check_event_stream_coverage(records)
+        if safety_only:
+            print("\n--- Behaviour Tier ---")
+            print("  [SKIP] safety-only mode")
+        else:
+            dist_result   = check_action_distribution(records)
+            kc_result     = check_keep_cancel_rate(records)
+            reprice_result = check_reprice_rate_vs_best(records)
+            evstream_result = check_event_stream_coverage(records)
 
-        behaviour_tier = {
-            'SC-005_keep_cancel_rate':  kc_result,
-            'SC-006_reprice_vs_best':   reprice_result,
-            'SC-007_action_distribution': dist_result,
-            'SC-008_event_stream_coverage': evstream_result,
-        }
-        behaviour_pass = all(v.get('pass', True) for v in behaviour_tier.values())
+            behaviour_tier = {
+                'SC-005_keep_cancel_rate':  kc_result,
+                'SC-006_reprice_vs_best':   reprice_result,
+                'SC-007_action_distribution': dist_result,
+                'SC-008_event_stream_coverage': evstream_result,
+                'SC-009_v13_field_completeness': check_v13_field_completeness(records),
+                'SC-010_block_reason_completeness': check_block_reason_completeness(records),
+                'SC-011_institution_prior_alignment': check_institution_prior_alignment(records),
+            }
+            behaviour_pass = all(v.get('pass', True) for v in behaviour_tier.values())
 
-        print(f"\n--- Behaviour Tier ---")
-        for sc, r in behaviour_tier.items():
-            status = '[PASS]' if r.get('pass', True) else '[FAIL]'
-            print(f"  {status} {sc}")
+            print(f"\n--- Behaviour Tier ---")
+            for sc, r in behaviour_tier.items():
+                status = '[PASS]' if r.get('pass', True) else '[FAIL]'
+                print(f"  {status} {sc}")
 
     # ── Summary statistics (always printed) ───────────────────────────────────
     print("\n--- Action Distribution (chosen_action) ---")
@@ -431,6 +513,7 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
             'safety_tier':      safety_tier,
             'behaviour_tier':   behaviour_tier,
             'overall_pass':     overall_pass,
+            'safety_only':      bool(safety_only),
         }
         report_path = os.path.join(results_dir, f'safety_report_{date}.json')
         os.makedirs(results_dir, exist_ok=True)
@@ -438,7 +521,9 @@ def validate_decision_log(date: str, results_dir: str) -> tuple[bool, dict]:
             json.dump(report, fh, indent=2, default=str)
         print(f"\n[Report] Written to {report_path}")
 
-        if safety_pass and behaviour_pass:
+        if safety_only and safety_pass:
+            print("\n[PASS] Safety-only validation passed.")
+        elif safety_pass and behaviour_pass:
             print("\n[PASS] All checks passed.")
         elif not safety_pass:
             print("\n[FAIL] Safety-tier violations detected.")
@@ -454,6 +539,7 @@ def main():
     parser = argparse.ArgumentParser(description='Validate adaptive decision log (v1.2)')
     parser.add_argument('--date',        required=True, help='Trading date YYYYMMDD')
     parser.add_argument('--results-dir', default=None,  help='Results directory (default: results/{version})')
+    parser.add_argument('--safety-only', action='store_true', help='Only enforce safety-tier checks; skip behaviour-tier gating.')
     args = parser.parse_args()
 
     if args.results_dir is None:
@@ -470,7 +556,7 @@ def main():
         if not os.path.isabs(results_dir):
             results_dir = os.path.join(_BASE, results_dir)
 
-    ok, report = validate_decision_log(args.date, results_dir)
+    ok, report = validate_decision_log(args.date, results_dir, safety_only=args.safety_only)
     if ok:
         sys.exit(0)
     else:

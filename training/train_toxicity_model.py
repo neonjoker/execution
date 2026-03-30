@@ -14,6 +14,7 @@ import sys
 import glob
 import argparse
 import logging
+import gc
 
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _BASE)
@@ -25,6 +26,24 @@ _EXCLUDE_COLS = {
     'adverse_selection_bp', 'signed_microprice_drift_5s_bp',
     'signed_mid_drift_5s_bp', 'signed_mid_drift_10s_bp',
 }
+
+
+def _numeric_feature_columns(df):
+    cols = []
+    dropped = []
+    import pandas as pd
+    for c in df.columns:
+        if c in _EXCLUDE_COLS:
+            continue
+        dtype = df[c].dtype
+        if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_numeric_dtype(dtype):
+            cols.append(c)
+        else:
+            dropped.append(f"{c}:{dtype}")
+    if dropped:
+        logger.info("Dropping non-numeric toxicity features (%d): %s%s",
+                    len(dropped), ", ".join(dropped[:10]), "..." if len(dropped) > 10 else "")
+    return cols
 
 
 def main():
@@ -54,6 +73,8 @@ def main():
         if args.sample_frac < 1.0:
             _df = _df.sample(frac=args.sample_frac, random_state=42)
         dfs.append(_df)
+        del _df
+        gc.collect()
     df = pd.concat(dfs, ignore_index=True)
     print(f"Loaded {len(df)} rows from {len(files)} files")
 
@@ -63,9 +84,14 @@ def main():
     train_end = int(n * 0.7)
     val_end   = int(n * 0.85)
 
-    feature_cols = [c for c in df.columns if c not in _EXCLUDE_COLS]
-    X_train = df.iloc[:train_end][feature_cols].fillna(0.0)
-    X_test  = df.iloc[val_end:][feature_cols].fillna(0.0)
+    feature_cols = _numeric_feature_columns(df)
+    X = df[feature_cols].copy()
+    for col in feature_cols:
+        if X[col].dtype == bool:
+            X[col] = X[col].astype('int8')
+    X = X.fillna(0.0)
+    X_train = X.iloc[:train_end]
+    X_test  = X.iloc[val_end:]
     y_train = df.iloc[:train_end]['adverse_selection_bp'].fillna(0.0)
 
     reg = XGBRegressor(n_estimators=300, max_depth=5, learning_rate=0.05,

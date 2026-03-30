@@ -84,7 +84,7 @@ class SafetyChecks:
             # Rule 2: cancel pending — block placement
             elif ledger.cancel_pending_qty > 0 and atype in _PLACE_ACTIONS:
                 blocked = True
-                reason = 'cancel_pending_qty > 0'
+                reason = f'cancel_pending_qty={ledger.cancel_pending_qty} > 0'
 
             # Rule 3: not enough available — block placement
             elif ledger.available_to_send_qty < lot_size and atype in _PLACE_ACTIONS:
@@ -99,12 +99,17 @@ class SafetyChecks:
             # Rule 5: no resting order — block resting-order actions
             elif not has_resting and atype in _RESTING_REQUIRED:
                 blocked = True
-                reason = 'no active resting order'
+                reason = 'no_active_resting_order'
 
             # Rule 6: resting order exists — block pure placement actions
             elif has_resting and atype in _NO_RESTING_REQUIRED:
                 blocked = True
-                reason = 'active resting order exists'
+                reason = 'active_resting_order_exists'
+
+            # Rule 7: tail window still requires available qty to be positive
+            elif tail_window_flag and atype in _PLACE_ACTIONS and ledger.available_to_send_qty <= 0:
+                blocked = True
+                reason = 'tail_window_no_available_qty'
 
             if blocked:
                 blocked_reasons[atype] = reason

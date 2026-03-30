@@ -416,7 +416,7 @@ def build_date(date_str: str, output_template: str, results_dir: str = None,
     _pq_writer = None
     _total_rows = 0
 
-    _results_dir = results_dir if results_dir else os.path.join(_BASE, 'results', 'v1.1')
+    _results_dir = results_dir if results_dir else os.path.join(_BASE, 'results', 'v1.3')
     try:
         child_orders_path = os.path.join(_results_dir,
                                          f'child_orders_{date_str}.parquet')
@@ -562,6 +562,11 @@ def build_date(date_str: str, output_template: str, results_dir: str = None,
                                 'parent_order_id': child.parent_order_id,
                                 'child_order_id':  child.cl_id,
                                 'observation_ts':  sec_to_datetime(obs_sec, trading_date),
+                                'dataset_version': 'resting_keep_v3',
+                                'source_results_dir': _results_dir,
+                                'sample_interval_sec': 2.0,
+                                'resting_order_price': order_price,
+                                'resting_order_qty': order_qty,
                             }
                             row.update(state)
                             row.update(labels)
@@ -603,7 +608,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dates',             required=True)
     parser.add_argument('--workers',           type=int, default=4)
-    parser.add_argument('--output',            default='training/datasets/resting_keep_{date}.parquet')
+    parser.add_argument('--output',            default='training/datasets/resting_keep_v3_{date}.parquet')
     parser.add_argument('--results-dir',       default=None, help='Results directory containing child_orders parquets')
     parser.add_argument('--symbol-batch-size', type=int, default=20,
                         help='Number of symbols to process per HDB batch (default: 1000)')

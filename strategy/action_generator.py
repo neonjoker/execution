@@ -182,6 +182,9 @@ class ActionGenerator:
             wait_horizon_sec=5,
         )
 
+        repair_mode = state.get('execution_mode') == 'COMPLETION_REPAIR'
+        repair_qty_mult = float(config.get('repair_qty_multiplier', 1.5 if repair_mode else 1.0))
+
         if not has_resting:
             # No resting order: generate WAIT + 3 placement actions
             # Compute placement quantity using same logic as generate()
@@ -197,6 +200,8 @@ class ActionGenerator:
             liquidity_budget = int(k_depth * opp_depth1 + k_flow * trade_vol_10s)
             max_child = int(config.get('max_child_vol', shortfall))
             raw_qty = min(shortfall, max_child, max(liquidity_budget, lot))
+            if repair_mode:
+                raw_qty = min(max_child, int(raw_qty * repair_qty_mult))
             raw_qty = (raw_qty // lot) * lot
 
             if SafetyChecks and ledger:
@@ -239,6 +244,8 @@ class ActionGenerator:
             liquidity_budget = int(k_depth * opp_depth1 + k_flow * trade_vol_10s)
             max_child = int(config.get('max_child_vol', max(shortfall, lot)))
             raw_qty = min(max(shortfall, lot), max_child, max(liquidity_budget, lot))
+            if repair_mode:
+                raw_qty = min(max_child, int(raw_qty * repair_qty_mult))
             raw_qty = (raw_qty // lot) * lot
 
             if SafetyChecks and ledger:

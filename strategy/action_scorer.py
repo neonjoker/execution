@@ -40,12 +40,14 @@ class ActionScorer:
     """
 
     def __init__(self, config: dict, fill_model, drift_model,
-                 resting_keep_model=None, toxicity_model=None):
+                 resting_keep_model=None, toxicity_model=None,
+                 institution_policy_prior=None):
         self._config            = config
         self._fill_model        = fill_model
         self._drift_model       = drift_model
         self._resting_keep_model = resting_keep_model
         self._toxicity_model    = toxicity_model
+        self._institution_policy_prior = institution_policy_prior
 
         # Scoring weights
         self._w_fill      = float(config.get('w_fill',  1.2))
@@ -59,6 +61,26 @@ class ActionScorer:
         self._churn_penalty = float(config.get('churn_penalty', 0.3))
         self._wait_score  = float(config.get('wait_score', 0.0))
         self._cancel_cost = float(config.get('cancel_cost', 0.1))
+        self._repair_wait_penalty = float(config.get('repair_wait_penalty', 0.35))
+        self._repair_keep_penalty = float(config.get('repair_keep_penalty', 0.25))
+        self._repair_passive_bonus = float(config.get('repair_passive_bonus', 0.15))
+        self._repair_cross_bonus = float(config.get('repair_cross_bonus', 0.3))
+        self._reprice_trigger_bonus = float(config.get('reprice_trigger_bonus', 0.2))
+        self._cross_trigger_bonus = float(config.get('cross_trigger_bonus', 0.3))
+        self._institution_prior_weight = float(config.get('institution_prior_weight', 0.2))
+        self._size_prior_weight = float(config.get('institution_size_prior_weight', 0.25))
+        self._institution_top_action_bonus = float(config.get('institution_top_action_bonus', 0.0))
+        self._institution_prior_repair_weight = float(
+            config.get('institution_prior_repair_weight', 0.0)
+        )
+        self._institution_size_prior_repair_weight = float(
+            config.get('institution_size_prior_repair_weight', 0.0)
+        )
+        self._institution_top_action_repair_bonus = float(
+            config.get('institution_top_action_repair_bonus', 0.0)
+        )
+        self._repeat_reprice_penalty = float(config.get('repeat_reprice_penalty', 0.05))
+        self._repeat_cross_penalty = float(config.get('repeat_cross_penalty', 0.1))
 
         # Urgency formula
         self._w_urgency       = float(config.get('w_urgency',       1.0))
@@ -91,10 +113,21 @@ class ActionScorer:
         self._flush_every            = int(config.get('decision_log_flush_every', 500))
         self._log_buffer: list[dict] = []
         self._log_file_path: Optional[str] = None
+        self._action_history: dict[str, list[str]] = {}
 
     def set_log_path(self, path: str) -> None:
         """Set the decision log file path."""
         self._log_file_path = path
+        self._log_buffer.clear()
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            # Each backtest run should own a fresh decision log for its date/version.
+            with open(path, 'w', encoding='utf-8'):
+                pass
+        except Exception as exc:
+            logger.warning("Failed to initialize decision log path %s: %s", path, exc)
 
     def score_and_select_batch(
         self,
@@ -162,6 +195,16 @@ class ActionScorer:
             for i, oi in enumerate(resting_order_map):
                 keep_preds[oi] = keep_pred_list[i]
 
+        # ── Institution prior batch (one per order) ─────────────────────────
+        prior_preds: dict[int, dict] = {}
+        if self._institution_policy_prior is not None:
+            try:
+                prior_list = self._institution_policy_prior.predict_batch(states_for_drift)
+                for oi, pred in enumerate(prior_list):
+                    prior_preds[oi] = pred
+            except Exception:
+                prior_preds = {}
+
         # ── Score each order ──────────────────────────────────────────────────
         results = []
         now_str = (now or datetime.now()).isoformat(timespec='milliseconds')
@@ -169,6 +212,7 @@ class ActionScorer:
         for oi, item in enumerate(orders):
             oid, po, state, cands = item[0], item[1], item[2], item[3]
             ledger_summary = item[4] if len(item) > 4 else {}
+            blocked_reasons = item[5] if len(item) > 5 else {}
 
             if not cands:
                 results.append((oid, None, {}))
@@ -178,11 +222,34 @@ class ActionScorer:
             tox_pred      = toxicity_preds[oi] if oi < len(toxicity_preds) else {}
             adverse_bp    = float(tox_pred.get('adverse_selection_bp', drift_hat))
             keep_pred     = keep_preds.get(oi, {})
+            prior_pred    = prior_preds.get(oi, {})
+
+            mode_info = self._classify_mode(state)
+            trigger_info = self._evaluate_triggers(state, keep_pred, tox_pred, mode_info)
+            state['execution_mode'] = mode_info.get('execution_mode')
+            state['repair_mode_reason'] = mode_info.get('repair_mode_reason')
+            state['keep_value_hint'] = float(keep_pred.get('keep_fill_qty_5s', 0.0))
+            active_exists = int(state.get('active_order_exists', 0)) == 1
+            lost_best = int(state.get('is_still_best', 0)) == 0
+            in_repair_mode = mode_info.get('execution_mode') == 'COMPLETION_REPAIR'
+            reprice_strength = float(trigger_info.get('reprice_trigger_strength', 0.0))
+            cross_strength = float(trigger_info.get('cross_trigger_strength', 0.0))
+            stale_score = float(state.get('active_order_stale_score', 0.0))
+            time_ratio = float(state.get('time_ratio', 0.0))
+            should_force_reprice = (
+                active_exists and lost_best and in_repair_mode and (
+                    reprice_strength >= float(self._config.get('forced_reprice_strength_threshold', 0.95))
+                    or cross_strength >= float(self._config.get('forced_cross_strength_threshold', 1.0))
+                ) and (
+                    stale_score >= float(self._config.get('forced_reprice_stale_score_threshold', 0.7))
+                    or time_ratio >= float(self._config.get('forced_reprice_time_ratio_threshold', 0.92))
+                )
+            )
 
             urgency   = self._compute_urgency(state)
             child_qty = max(1, max((a.order_qty for a in cands if a.order_qty > 0), default=1))
 
-            scored: list[tuple[float, int, bool]] = []
+            scored: list[dict] = []
             # Only build candidate log entries when explicitly requested
             _build_candidates = self._log_enabled and self._log_include_candidates
             candidate_log_entries: list[dict] = [] if _build_candidates else []
@@ -192,9 +259,15 @@ class ActionScorer:
                 fp = fill_pred_map.get((oi, ai), {})
                 fill_hat_qty = float(fp.get('expected_fill_qty_5s', 0.0))
 
+                base_score = 0.0
+                mode_bonus = 0.0
+                trigger_bonus = 0.0
+                institution_prior_bonus = 0.0
+                extra_penalty = 0.0
+
                 # Per-action score computation
                 if atype == 'WAIT':
-                    total_score = self._wait_score
+                    base_score = self._wait_score
                     cost_bp = 0.0
 
                 elif atype == 'KEEP_EXISTING':
@@ -212,21 +285,21 @@ class ActionScorer:
                             (1.0 - active_price_offset * 0.1)
                             * (1.0 if is_still_best else 0.5)
                         )
-                    total_score = (
+                    base_score = (
                         self._w_keep * keep_fill_value
                         - self._w_adverse * adverse_bp / 100.0
                     )
                     cost_bp = 0.0
 
                 elif atype == 'CANCEL_EXISTING':
-                    total_score = -self._churn_penalty - self._cancel_cost
+                    base_score = -self._churn_penalty - self._cancel_cost
                     cost_bp = 0.0
 
                 elif atype in _CANCEL_REPRICE_TYPES:
                     # Scored as repriced-PLACE value minus churn_penalty
                     fill_value = (fill_hat_qty / max(child_qty, 1)) * (1.0 + self._gamma_u * urgency)
                     cost_bp = self._compute_cost_bp(action, state)
-                    total_score = (
+                    base_score = (
                         self._w_fill  * fill_value
                         - self._w_cost  * cost_bp / 100.0
                         - self._w_adverse * adverse_bp / 100.0
@@ -237,28 +310,54 @@ class ActionScorer:
                     # PLACE_* and v1.1 types
                     fill_value = (fill_hat_qty / max(child_qty, 1)) * (1.0 + self._gamma_u * urgency)
                     cost_bp    = self._compute_cost_bp(action, state)
-                    total_score = (
+                    base_score = (
                         self._w_fill  * fill_value
                         - self._w_cost  * cost_bp / 100.0
                         - self._w_drift * adverse_bp / 100.0
                     )
 
+                mode_bonus = self._compute_mode_bonus(atype, mode_info)
+                trigger_bonus = self._compute_trigger_bonus(atype, trigger_info)
+                institution_prior_bonus = self._compute_institution_prior_bonus(
+                    atype, action, prior_pred, ledger_summary, mode_info
+                )
+                extra_penalty = self._compute_extra_penalty(oid, atype)
+                total_score = (
+                    base_score
+                    + mode_bonus
+                    + trigger_bonus
+                    + institution_prior_bonus
+                    - extra_penalty
+                )
+
                 # Legacy hard blocks (v1.1 compat)
                 blocked = False
+                block_reason: Optional[str] = None
                 if atype == 'AGGRESSIVE_PLUS' and urgency < self._low_thresh:
                     blocked = True
+                    block_reason = f'urgency={urgency:.3f} < low_thresh={self._low_thresh}'
                 elif atype == 'PASSIVE_BEST' and urgency > self._high_thresh:
                     blocked = True
+                    block_reason = f'urgency={urgency:.3f} > high_thresh={self._high_thresh}'
+                elif atype in ('WAIT', 'KEEP_EXISTING') and should_force_reprice:
+                    blocked = True
+                    block_reason = 'lost_best_with_reprice_or_cross_trigger'
 
-                scored.append((total_score, ai, blocked))
+                scored.append({
+                    'score': total_score,
+                    'ai': ai,
+                    'blocked': blocked,
+                    'block_reason': block_reason,
+                    'base_score': base_score,
+                    'mode_bonus': mode_bonus,
+                    'trigger_bonus': trigger_bonus,
+                    'institution_prior_bonus': institution_prior_bonus,
+                    'extra_penalty': extra_penalty,
+                    'fill_hat_qty': fill_hat_qty,
+                    'cost_bp': cost_bp,
+                })
 
                 if _build_candidates:
-                    block_reason: Optional[str] = None
-                    if blocked:
-                        if atype == 'AGGRESSIVE_PLUS':
-                            block_reason = f'urgency={urgency:.3f} < low_thresh={self._low_thresh}'
-                        else:
-                            block_reason = f'urgency={urgency:.3f} > high_thresh={self._high_thresh}'
                     candidate_log_entries.append({
                         'action':       atype,
                         'order_price':  round(float(action.order_price), 4),
@@ -267,6 +366,11 @@ class ActionScorer:
                                         if atype == 'KEEP_EXISTING' else None,
                         'toxicity_hat': round(adverse_bp, 4),
                         'cost_hat_bp':  round(cost_bp, 4),
+                        'base_score':   round(base_score, 6),
+                        'mode_bonus':   round(mode_bonus, 6),
+                        'trigger_bonus': round(trigger_bonus, 6),
+                        'institution_prior_bonus': round(institution_prior_bonus, 6),
+                        'extra_penalty': round(extra_penalty, 6),
                         'total_score':  round(total_score, 6),
                         'blocked':      blocked,
                         'block_reason': block_reason,
@@ -275,10 +379,28 @@ class ActionScorer:
             # Select highest-scoring unblocked action
             best_action = None
             best_score  = float('-inf')
-            for (score, ai, blocked) in scored:
-                if not blocked and score > best_score:
-                    best_score  = score
-                    best_action = cands[ai]
+            best_components = {
+                'base_score': 0.0,
+                'mode_bonus': 0.0,
+                'trigger_bonus': 0.0,
+                'institution_prior_bonus': 0.0,
+                'extra_penalty': 0.0,
+                'fill_hat_qty': 0.0,
+                'cost_bp': 0.0,
+            }
+            for cand_score in scored:
+                if not cand_score['blocked'] and cand_score['score'] > best_score:
+                    best_score = cand_score['score']
+                    best_action = cands[cand_score['ai']]
+                    best_components = {
+                        'base_score': cand_score['base_score'],
+                        'mode_bonus': cand_score['mode_bonus'],
+                        'trigger_bonus': cand_score['trigger_bonus'],
+                        'institution_prior_bonus': cand_score['institution_prior_bonus'],
+                        'extra_penalty': cand_score['extra_penalty'],
+                        'fill_hat_qty': cand_score['fill_hat_qty'],
+                        'cost_bp': cand_score['cost_bp'],
+                    }
 
             if self._log_enabled:
                 state_summary = self._extract_state_summary(state, urgency)
@@ -291,12 +413,35 @@ class ActionScorer:
                     'state_summary':   state_summary,
                     'child_qty':       int(child_qty),
                     'candidate_actions': candidate_log_entries,
+                    'blocked_actions': list(blocked_reasons.keys()),
+                    'block_reasons': blocked_reasons,
                     'pred_fill':       round(float(fill_pred_map.get((oi, 0), {}).get('expected_fill_qty_5s', 0.0)), 2),
                     'pred_keep_fill':  round(float(keep_pred.get('keep_fill_qty_5s', 0.0)), 2),
                     'pred_toxicity':   round(adverse_bp, 4),
+                    'execution_mode': mode_info.get('execution_mode'),
+                    'repair_mode_reason': mode_info.get('repair_mode_reason'),
+                    'pressure_score': round(float(mode_info.get('pressure_score', 0.0)), 6),
+                    'tail_risk_score': round(float(mode_info.get('tail_risk_score', 0.0)), 6),
+                    'reprice_trigger_flag': int(trigger_info.get('reprice_trigger_flag', 0)),
+                    'reprice_trigger_reason': trigger_info.get('reprice_trigger_reason', ''),
+                    'reprice_trigger_strength': round(float(trigger_info.get('reprice_trigger_strength', 0.0)), 6),
+                    'cross_trigger_flag': int(trigger_info.get('cross_trigger_flag', 0)),
+                    'cross_trigger_reason': trigger_info.get('cross_trigger_reason', ''),
+                    'cross_trigger_strength': round(float(trigger_info.get('cross_trigger_strength', 0.0)), 6),
+                    'institution_action_prior': prior_pred.get('action_prior', {}),
+                    'institution_size_prior': round(float(prior_pred.get('size_prior_ratio', 0.0)), 6),
+                    'institution_top_action': prior_pred.get('top_action', 'WAIT'),
+                    'blocked_reprice_reason': blocked_reasons.get('CANCEL_AND_REPRICE_PASSIVE'),
+                    'blocked_cross_reason': blocked_reasons.get('CANCEL_AND_CROSS'),
                     'chosen_action':   best_action.action_type if best_action else None,
                     'chosen_qty':      int(best_action.order_qty) if best_action else 0,
                     'chosen_price':    round(float(best_action.order_price), 4) if best_action else None,
+                    'base_score': round(float(best_components['base_score']), 6),
+                    'mode_bonus': round(float(best_components['mode_bonus']), 6),
+                    'trigger_bonus': round(float(best_components['trigger_bonus']), 6),
+                    'institution_prior_bonus': round(float(best_components['institution_prior_bonus']), 6),
+                    'extra_penalty': round(float(best_components['extra_penalty']), 6),
+                    'final_score': round(float(best_score if best_action else 0.0), 6),
                 }
                 self._emit_log(log_entry)
 
@@ -306,7 +451,15 @@ class ActionScorer:
                 'adverse_bp':     adverse_bp,
                 'keep_pred':      keep_pred,
                 'best_score':     best_score,
+                'best_components': best_components,
+                'mode_info':      mode_info,
+                'trigger_info':   trigger_info,
+                'prior_info':     prior_pred,
+                'blocked_reasons': blocked_reasons,
             }
+            if best_action is not None:
+                self._action_history.setdefault(oid, []).append(best_action.action_type)
+                self._action_history[oid] = self._action_history[oid][-5:]
             results.append((oid, best_action, score_details))
 
         return results
@@ -352,7 +505,114 @@ class ActionScorer:
             'is_still_best':      int(state.get('is_still_best', 0)),
             'active_order_age_sec': round(float(state.get('active_order_age_sec', 0.0)), 2),
             'tail_window_flag':   int(state.get('tail_window_flag', 0)),
+            'active_order_exists': int(state.get('active_order_exists', 0)),
+            'add_buy_volume_3s': int(state.get('add_buy_volume_3s', 0)),
+            'cancel_to_add_ratio_3s': round(float(state.get('cancel_to_add_ratio_3s', 0.0)), 4),
+            'active_order_stale_score': round(float(state.get('active_order_stale_score', 0.0)), 4),
+            'required_rate_to_complete': round(float(state.get('required_rate_to_complete', 0.0)), 4),
+            'high_pressure_flag': int(state.get('high_pressure_flag', 0)),
+            'execution_mode': state.get('execution_mode'),
         }
+
+    def _classify_mode(self, state: dict) -> dict:
+        try:
+            from strategy.execution_mode import classify_execution_mode
+            return classify_execution_mode(state, self._config)
+        except Exception:
+            return {
+                'execution_mode': 'ALPHA_CAPTURE',
+                'repair_mode_reason': 'mode_classifier_unavailable',
+                'pressure_score': 0.0,
+                'tail_risk_score': 0.0,
+            }
+
+    def _evaluate_triggers(self, state: dict, keep_pred: dict, toxicity_pred: dict, mode_info: dict) -> dict:
+        trigger_info = {}
+        local_state = dict(state)
+        local_state['execution_mode'] = mode_info.get('execution_mode')
+        local_state['keep_value_hint'] = float(keep_pred.get('keep_fill_qty_5s', 0.0))
+        try:
+            from strategy.reprice_trigger import evaluate_reprice_trigger
+            trigger_info.update(evaluate_reprice_trigger(local_state, keep_pred, self._config))
+        except Exception:
+            trigger_info.update({
+                'reprice_trigger_flag': 0,
+                'reprice_trigger_strength': 0.0,
+                'reprice_trigger_reason': 'reprice_trigger_unavailable',
+            })
+        try:
+            from strategy.cross_trigger import evaluate_cross_trigger
+            trigger_info.update(evaluate_cross_trigger(local_state, toxicity_pred, self._config))
+        except Exception:
+            trigger_info.update({
+                'cross_trigger_flag': 0,
+                'cross_trigger_strength': 0.0,
+                'cross_trigger_reason': 'cross_trigger_unavailable',
+            })
+        return trigger_info
+
+    def _compute_mode_bonus(self, action_type: str, mode_info: dict) -> float:
+        if mode_info.get('execution_mode') != 'COMPLETION_REPAIR':
+            return 0.0
+        if action_type == 'WAIT':
+            return -self._repair_wait_penalty
+        if action_type == 'KEEP_EXISTING':
+            return -self._repair_keep_penalty
+        if action_type in ('PLACE_PASSIVE_IMPROVE', 'CANCEL_AND_REPRICE_PASSIVE'):
+            return self._repair_passive_bonus
+        if action_type in ('PLACE_AGGRESSIVE_CROSS', 'CANCEL_AND_CROSS'):
+            return self._repair_cross_bonus
+        return 0.0
+
+    def _compute_trigger_bonus(self, action_type: str, trigger_info: dict) -> float:
+        bonus = 0.0
+        if action_type == 'CANCEL_AND_REPRICE_PASSIVE':
+            bonus += float(trigger_info.get('reprice_trigger_strength', 0.0)) * self._reprice_trigger_bonus
+        if action_type in ('PLACE_AGGRESSIVE_CROSS', 'CANCEL_AND_CROSS'):
+            bonus += float(trigger_info.get('cross_trigger_strength', 0.0)) * self._cross_trigger_bonus
+        return bonus
+
+    def _compute_institution_prior_bonus(
+        self,
+        action_type: str,
+        action,
+        prior_pred: dict,
+        ledger_summary: dict,
+        mode_info: dict,
+    ) -> float:
+        action_prior = prior_pred.get('action_prior', {}) or {}
+        in_repair = mode_info.get('execution_mode') == 'COMPLETION_REPAIR'
+        action_weight = (
+            self._institution_prior_repair_weight if in_repair else self._institution_prior_weight
+        )
+        size_weight = (
+            self._institution_size_prior_repair_weight if in_repair else self._size_prior_weight
+        )
+        top_action_bonus_weight = (
+            self._institution_top_action_repair_bonus
+            if in_repair else self._institution_top_action_bonus
+        )
+        action_bonus = float(action_prior.get(action_type, 0.0)) * action_weight
+        if prior_pred.get('top_action') == action_type:
+            action_bonus += top_action_bonus_weight
+        size_ratio = float(prior_pred.get('size_prior_ratio', 0.0))
+        size_bonus = 0.0
+        size_eligible_actions = {
+            'PLACE_PASSIVE_BEST', 'PLACE_PASSIVE_IMPROVE', 'PLACE_AGGRESSIVE_CROSS',
+            'CANCEL_AND_REPRICE_PASSIVE', 'CANCEL_AND_CROSS',
+        }
+        if getattr(action, 'order_qty', 0) > 0 and ledger_summary and action_type in size_eligible_actions:
+            size_bonus = min(0.1, size_ratio * size_weight * 0.1)
+        return action_bonus + size_bonus
+
+    def _compute_extra_penalty(self, oid: str, action_type: str) -> float:
+        history = self._action_history.get(oid, [])
+        penalty = 0.0
+        if action_type == 'CANCEL_AND_REPRICE_PASSIVE' and history and history[-1] == action_type:
+            penalty += self._repeat_reprice_penalty
+        if action_type in ('PLACE_AGGRESSIVE_CROSS', 'CANCEL_AND_CROSS') and history and history[-1] == action_type:
+            penalty += self._repeat_cross_penalty
+        return penalty
 
     # ─── decision log helpers ─────────────────────────────────────────────────
 
