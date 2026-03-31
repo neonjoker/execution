@@ -44,6 +44,7 @@ class StateBuilder:
         ledger=None,                # InventoryLedger (v1.2, optional)
         state_machine=None,         # OrderStateMachine (v1.2, optional)
         recent_orders: list = None, # StepOrder events in rolling window (v1.2, optional)
+        recent_fill_qty_10s: int = 0,
     ) -> Optional[dict]:
         """
         Returns state dict (see data-model.md §1) or None if tick unavailable.
@@ -89,10 +90,12 @@ class StateBuilder:
 
         remaining_rate = remaining_qty / max(remaining_sec, 1.0)
         required_rate_to_complete = remaining_rate
-        recent_fill_qty_10s = 0
-        # We do not have reliable recent child-fill flow here; neutral default avoids
-        # treating every observation as a repair shortfall.
-        recent_fill_progress_ratio = 1.0
+        recent_fill_qty_10s = max(0, int(recent_fill_qty_10s))
+        expected_fill_need_10s = max(required_rate_to_complete * 10.0, _EPS)
+        if recent_fill_qty_10s > 0:
+            recent_fill_progress_ratio = recent_fill_qty_10s / expected_fill_need_10s
+        else:
+            recent_fill_progress_ratio = min(1.0, completion_ratio / max(time_ratio, _EPS))
         high_pressure_flag = 0
 
         state.update({

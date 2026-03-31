@@ -1,7 +1,7 @@
 # TWAP Execution Strategy — Configuration
 
 # Version — determines output subdirectory: results/{version}/
-version: v1.3_stoploss
+version: v1.4
 
 # Engine
 account_id: 77869
@@ -82,9 +82,11 @@ adaptive:
   institution_prior_weight: 0.12
   institution_size_prior_weight: 0.08
   institution_top_action_bonus: 0.03
-  institution_prior_repair_weight: 0.0
-  institution_size_prior_repair_weight: 0.0
-  institution_top_action_repair_bonus: 0.0
+  institution_cancel_passive_alias_scale: 0.18
+  institution_cancel_cross_alias_scale: 0.22
+  institution_prior_repair_weight: 0.05
+  institution_size_prior_repair_weight: 0.03
+  institution_top_action_repair_bonus: 0.01
   repair_mode_threshold: 0.8
   repair_activation_time_ratio: 0.82
   repair_force_time_ratio: 0.92
@@ -92,18 +94,22 @@ adaptive:
   repair_required_rate_threshold: 15.0
   repair_tail_time_ratio: 0.85
   repair_wait_penalty: 0.1
-  repair_keep_penalty: 0.05
-  repair_passive_bonus: 0.05
-  repair_cross_bonus: 0.08
+  repair_keep_penalty: 0.15
+  repair_passive_bonus: 0.12
+  repair_cross_bonus: 0.20
+  repair_cancel_cross_bonus: 0.32
   reprice_age_threshold_sec: 45
   reprice_keep_prob_floor: 0.1
   reprice_trigger_threshold: 0.85
-  reprice_trigger_bonus: 0.08
+  reprice_trigger_bonus: 0.15
   cross_trigger_threshold: 0.95
   cross_toxicity_threshold_bp: 3.0
   cross_tail_time_ratio: 0.95
   cross_keep_value_ceiling: 0.02
-  cross_trigger_bonus: 0.12
+  cross_trigger_bonus: 0.20
+  cancel_cross_trigger_bonus: 0.38
+  place_cross_without_trigger_penalty: 0.08
+  cancel_cross_without_trigger_penalty: 0.22
   repeat_reprice_penalty: 0.05
   repeat_cross_penalty: 0.1
   forced_reprice_strength_threshold: 0.95

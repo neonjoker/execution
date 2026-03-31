@@ -82,7 +82,7 @@ class SafetyChecks:
                 reason = 'risk_check_fail'
 
             # Rule 2: cancel pending — block placement
-            elif ledger.cancel_pending_qty > 0 and atype in _PLACE_ACTIONS:
+            elif ledger.cancel_pending_qty > 0 and atype in _NO_RESTING_REQUIRED:
                 blocked = True
                 reason = f'cancel_pending_qty={ledger.cancel_pending_qty} > 0'
 

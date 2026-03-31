@@ -1,6 +1,6 @@
 ﻿# execution Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-03-25
+Auto-generated from all feature plans. Last updated: 2026-03-30
 
 ## Active Technologies
 - Python 3.x (matching `../optimal_execution/.venv/`), Node.js 20+ for frontend + FastAPI, uvicorn, pydantic, aiosqlite (backend); React 18, TypeScript, Vite, react-plotly.js (frontend) (002-child-order-analysis)
@@ -11,6 +11,8 @@ Auto-generated from all feature plans. Last updated: 2026-03-25
 - Parquet for training datasets; joblib `.pkl` for model files; jsonl for decision logs; YAML for config snapshots (003-adaptive-twap-v1)
 - Python 3.x matching `../optimal_execution/.venv/` + XGBoost, pandas, numpy, joblib, PyYAML — all in venv; `hft_py` (HDB access), `hdb` module via venv (004-adaptive-twap-v12)
 - Parquet for training datasets; `.pkl` (joblib) for model artifacts; JSONL for decision logs; YAML for config snapshots; SQLite for backtest engine (per-process isolation) (004-adaptive-twap-v12)
+- Python 3.x (matching `../optimal_execution/.venv/`) + XGBoost, pandas, numpy, joblib, PyYAML — all present in venv; `hft_py` / `hdb` for HDB access (006-adaptive-twap-v14-repair)
+- YAML config, Parquet child_orders, JSONL decision logs, joblib `.pkl` model files, SQLite for backtest engine (006-adaptive-twap-v14-repair)
 
 - Python 3.x (matching `../optimal_execution/.venv/`); Node.js 20+ for frontend build + FastAPI, uvicorn, pydantic, aiosqlite (backend); Vite, React 18, TypeScript (frontend) (001-runtime-monitor-dashboard)
 
@@ -121,10 +123,9 @@ python training/validate_decision_log.py --date 20251219 --results-dir results/v
 Python 3.x (matching `../optimal_execution/.venv/`); Node.js 20+ for frontend build: Follow standard conventions
 
 ## Recent Changes
+- 006-adaptive-twap-v14-repair: Added Python 3.x (matching `../optimal_execution/.venv/`) + XGBoost, pandas, numpy, joblib, PyYAML — all present in venv; `hft_py` / `hdb` for HDB access
 - 004-adaptive-twap-v12: Implemented v1.2 Ledger — InventoryLedger + OrderStateMachine + SafetyChecks (execution/ package), unified action space (generate_unified), MarketEventBuilder, RestingOrderKeepModel, ToxicityModel, extended StateBuilder, v1.2 validate_decision_log with safety report
 - 004-adaptive-twap-v12: Added Python 3.x matching `../optimal_execution/.venv/` + XGBoost, pandas, numpy, joblib, PyYAML — all in venv; `hft_py` (HDB access), `hdb` module via venv
-- 003-adaptive-twap-v1: Added Python 3.x (matching `../optimal_execution/.venv/`) + XGBoost, pandas, numpy, joblib, PyYAML — all present in the venv; `hdb` module available via `optimal_execution/.venv/`
-- 003-adaptive-twap-v1: Added Python 3.x + XGBoost, pandas, numpy, joblib — adaptive Fill/Drift models for TWAP action scoring
 
 
 <!-- MANUAL ADDITIONS START -->

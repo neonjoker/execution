@@ -323,6 +323,7 @@ def generate_from_tca(
     # Build YAML records
     parent_orders = []
     tca_benchmarks = {}
+    used_order_ids = set()
 
     for row in sampled_df.to_dict(orient="records"):
         symbol = row["symbol"]
@@ -334,16 +335,26 @@ def generate_from_tca(
 
         start_str = hhmmssmmm_to_str(row["start_time"])
         end_str   = hhmmssmmm_to_str(row["end_time"])
-        order_id  = f"{symbol}_{side}_{start_str}"
+        base_order_id = f"{symbol}_{side}_{start_str}"
+        order_id = base_order_id
+        algo_inst_id = str(row["algo_inst_id"])
+        if order_id in used_order_ids:
+            order_id = f"{base_order_id}_{algo_inst_id}"
+        suffix_idx = 2
+        while order_id in used_order_ids:
+            order_id = f"{base_order_id}_{algo_inst_id}_{suffix_idx}"
+            suffix_idx += 1
+        used_order_ids.add(order_id)
 
         parent_orders.append({
+            'order_id':     order_id,
             'symbol':       symbol,
             'side':         side,
             'total_volume': total_volume,
             'start_time':   start_str,
             'end_time':     end_str,
             'window_type':  'tca_real',
-            'algo_inst_id': str(row["algo_inst_id"]),
+            'algo_inst_id': algo_inst_id,
         })
 
         real_vwap = 0.0
@@ -354,7 +365,7 @@ def generate_from_tca(
             'real_vwap_yuan':      float(real_vwap),
             'real_completion':     float(row["real_completion"]),
             'institution_fill_rate': float(row["real_completion"]),
-            'algo_inst_id':        str(row["algo_inst_id"]),
+            'algo_inst_id':        algo_inst_id,
         }
 
     buy_n  = sum(1 for o in parent_orders if o['side'] == 1)

@@ -65,11 +65,29 @@ class ActionScorer:
         self._repair_keep_penalty = float(config.get('repair_keep_penalty', 0.25))
         self._repair_passive_bonus = float(config.get('repair_passive_bonus', 0.15))
         self._repair_cross_bonus = float(config.get('repair_cross_bonus', 0.3))
+        self._repair_cancel_cross_bonus = float(
+            config.get('repair_cancel_cross_bonus', self._repair_cross_bonus)
+        )
         self._reprice_trigger_bonus = float(config.get('reprice_trigger_bonus', 0.2))
         self._cross_trigger_bonus = float(config.get('cross_trigger_bonus', 0.3))
+        self._cancel_cross_trigger_bonus = float(
+            config.get('cancel_cross_trigger_bonus', self._cross_trigger_bonus)
+        )
+        self._place_cross_without_trigger_penalty = float(
+            config.get('place_cross_without_trigger_penalty', 0.0)
+        )
+        self._cancel_cross_without_trigger_penalty = float(
+            config.get('cancel_cross_without_trigger_penalty', 0.0)
+        )
         self._institution_prior_weight = float(config.get('institution_prior_weight', 0.2))
         self._size_prior_weight = float(config.get('institution_size_prior_weight', 0.25))
         self._institution_top_action_bonus = float(config.get('institution_top_action_bonus', 0.0))
+        self._institution_cancel_passive_alias_scale = float(
+            config.get('institution_cancel_passive_alias_scale', 0.0)
+        )
+        self._institution_cancel_cross_alias_scale = float(
+            config.get('institution_cancel_cross_alias_scale', 0.0)
+        )
         self._institution_prior_repair_weight = float(
             config.get('institution_prior_repair_weight', 0.0)
         )
@@ -222,7 +240,7 @@ class ActionScorer:
             tox_pred      = toxicity_preds[oi] if oi < len(toxicity_preds) else {}
             adverse_bp    = float(tox_pred.get('adverse_selection_bp', drift_hat))
             keep_pred     = keep_preds.get(oi, {})
-            prior_pred    = prior_preds.get(oi, {})
+            prior_pred    = self._normalize_institution_prior(prior_preds.get(oi, {}))
 
             mode_info = self._classify_mode(state)
             trigger_info = self._evaluate_triggers(state, keep_pred, tox_pred, mode_info)
@@ -241,6 +259,15 @@ class ActionScorer:
                     reprice_strength >= float(self._config.get('forced_reprice_strength_threshold', 0.95))
                     or cross_strength >= float(self._config.get('forced_cross_strength_threshold', 1.0))
                 ) and (
+                    stale_score >= float(self._config.get('forced_reprice_stale_score_threshold', 0.7))
+                    or time_ratio >= float(self._config.get('forced_reprice_time_ratio_threshold', 0.92))
+                )
+            )
+            should_force_cross = (
+                active_exists and lost_best and in_repair_mode
+                and cross_strength >= float(self._config.get('forced_cross_strength_threshold', 1.0))
+                and adverse_bp >= float(self._config.get('cross_toxicity_threshold_bp', 1.0))
+                and (
                     stale_score >= float(self._config.get('forced_reprice_stale_score_threshold', 0.7))
                     or time_ratio >= float(self._config.get('forced_reprice_time_ratio_threshold', 0.92))
                 )
@@ -322,6 +349,10 @@ class ActionScorer:
                     atype, action, prior_pred, ledger_summary, mode_info
                 )
                 extra_penalty = self._compute_extra_penalty(oid, atype)
+                if atype == 'PLACE_AGGRESSIVE_CROSS' and not int(trigger_info.get('cross_trigger_flag', 0)):
+                    extra_penalty += self._place_cross_without_trigger_penalty
+                if atype == 'CANCEL_AND_CROSS' and not int(trigger_info.get('cross_trigger_flag', 0)):
+                    extra_penalty += self._cancel_cross_without_trigger_penalty
                 total_score = (
                     base_score
                     + mode_bonus
@@ -339,6 +370,11 @@ class ActionScorer:
                 elif atype == 'PASSIVE_BEST' and urgency > self._high_thresh:
                     blocked = True
                     block_reason = f'urgency={urgency:.3f} > high_thresh={self._high_thresh}'
+                elif should_force_cross and atype in (
+                    'WAIT', 'KEEP_EXISTING', 'CANCEL_EXISTING', 'CANCEL_AND_REPRICE_PASSIVE'
+                ):
+                    blocked = True
+                    block_reason = 'strong_cross_trigger'
                 elif atype in ('WAIT', 'KEEP_EXISTING') and should_force_reprice:
                     blocked = True
                     block_reason = 'lost_best_with_reprice_or_cross_trigger'
@@ -421,6 +457,12 @@ class ActionScorer:
                     'execution_mode': mode_info.get('execution_mode'),
                     'repair_mode_reason': mode_info.get('repair_mode_reason'),
                     'pressure_score': round(float(mode_info.get('pressure_score', 0.0)), 6),
+                    'pressure_score_components': {
+                        key: round(float(val), 6)
+                        for key, val in (
+                            mode_info.get('pressure_score_components', {}) or {}
+                        ).items()
+                    },
                     'tail_risk_score': round(float(mode_info.get('tail_risk_score', 0.0)), 6),
                     'reprice_trigger_flag': int(trigger_info.get('reprice_trigger_flag', 0)),
                     'reprice_trigger_reason': trigger_info.get('reprice_trigger_reason', ''),
@@ -524,6 +566,13 @@ class ActionScorer:
                 'repair_mode_reason': 'mode_classifier_unavailable',
                 'pressure_score': 0.0,
                 'tail_risk_score': 0.0,
+                'pressure_score_components': {
+                    'lag_pressure': 0.0,
+                    'rate_pressure': 0.0,
+                    'stale_pressure': 0.0,
+                    'progress_shortfall': 0.0,
+                    'tail_pressure': 0.0,
+                },
             }
 
     def _evaluate_triggers(self, state: dict, keep_pred: dict, toxicity_pred: dict, mode_info: dict) -> dict:
@@ -560,16 +609,23 @@ class ActionScorer:
             return -self._repair_keep_penalty
         if action_type in ('PLACE_PASSIVE_IMPROVE', 'CANCEL_AND_REPRICE_PASSIVE'):
             return self._repair_passive_bonus
-        if action_type in ('PLACE_AGGRESSIVE_CROSS', 'CANCEL_AND_CROSS'):
+        if action_type == 'PLACE_AGGRESSIVE_CROSS':
             return self._repair_cross_bonus
+        if action_type == 'CANCEL_AND_CROSS':
+            return self._repair_cancel_cross_bonus
         return 0.0
 
     def _compute_trigger_bonus(self, action_type: str, trigger_info: dict) -> float:
         bonus = 0.0
         if action_type == 'CANCEL_AND_REPRICE_PASSIVE':
             bonus += float(trigger_info.get('reprice_trigger_strength', 0.0)) * self._reprice_trigger_bonus
-        if action_type in ('PLACE_AGGRESSIVE_CROSS', 'CANCEL_AND_CROSS'):
+        if action_type == 'PLACE_AGGRESSIVE_CROSS':
             bonus += float(trigger_info.get('cross_trigger_strength', 0.0)) * self._cross_trigger_bonus
+        if action_type == 'CANCEL_AND_CROSS':
+            bonus += (
+                float(trigger_info.get('cross_trigger_strength', 0.0))
+                * self._cancel_cross_trigger_bonus
+            )
         return bonus
 
     def _compute_institution_prior_bonus(
@@ -604,6 +660,40 @@ class ActionScorer:
         if getattr(action, 'order_qty', 0) > 0 and ledger_summary and action_type in size_eligible_actions:
             size_bonus = min(0.1, size_ratio * size_weight * 0.1)
         return action_bonus + size_bonus
+
+    def _normalize_institution_prior(self, prior_pred: dict) -> dict:
+        if not isinstance(prior_pred, dict) or not prior_pred:
+            return prior_pred or {}
+
+        raw_prior = prior_pred.get('action_prior', {}) or {}
+        if not isinstance(raw_prior, dict) or not raw_prior:
+            return prior_pred
+
+        action_prior = {str(k): float(v) for k, v in raw_prior.items()}
+        passive_anchor = max(
+            float(action_prior.get('PLACE_PASSIVE_BEST', 0.0)),
+            float(action_prior.get('PLACE_PASSIVE_IMPROVE', 0.0)),
+        )
+        cross_anchor = float(action_prior.get('PLACE_AGGRESSIVE_CROSS', 0.0))
+
+        if self._institution_cancel_passive_alias_scale > 0.0 and passive_anchor > 0.0:
+            action_prior['CANCEL_AND_REPRICE_PASSIVE'] = max(
+                float(action_prior.get('CANCEL_AND_REPRICE_PASSIVE', 0.0)),
+                passive_anchor * self._institution_cancel_passive_alias_scale,
+            )
+        if self._institution_cancel_cross_alias_scale > 0.0 and cross_anchor > 0.0:
+            action_prior['CANCEL_AND_CROSS'] = max(
+                float(action_prior.get('CANCEL_AND_CROSS', 0.0)),
+                cross_anchor * self._institution_cancel_cross_alias_scale,
+            )
+
+        total = sum(max(0.0, float(v)) for v in action_prior.values())
+        if total > 0.0:
+            action_prior = {k: float(max(0.0, float(v)) / total) for k, v in action_prior.items()}
+        normalized = dict(prior_pred)
+        normalized['action_prior'] = action_prior
+        normalized['top_action'] = max(action_prior, key=action_prior.get) if action_prior else prior_pred.get('top_action', 'WAIT')
+        return normalized
 
     def _compute_extra_penalty(self, oid: str, action_type: str) -> float:
         history = self._action_history.get(oid, [])

@@ -177,6 +177,8 @@ class TwapStrategy(BaseStrategy):
         # ── Versioned results directory ───────────────────────────────────
         version = self.config.get('version', 'v1.0')
         self._results_dir = os.path.join(self._base_dir, 'results', version)
+        self._orders_tag = config_overrides.get('orders_tag', '') if config_overrides else ''
+        self._tag_suffix = f'_{self._orders_tag}' if self._orders_tag else ''
 
         # ── Load parent orders ────────────────────────────────────────────
         # Lookup order (first match wins):
@@ -184,7 +186,7 @@ class TwapStrategy(BaseStrategy):
         #   2. results/{version}/parent_orders_{date}.yaml         (versioned)
         #   3. config/parent_orders_{date}.yaml                    (local config)
         #   4. ../optimal_execution/config/parent_orders_{date}.yaml (fallback)
-        orders_tag = config_overrides.get('orders_tag', '') if config_overrides else ''
+        orders_tag = self._orders_tag
         _po_filename_tag = f'parent_orders_{orders_tag}_{date_str}.yaml' if orders_tag else None
         _po_filename     = f'parent_orders_{date_str}.yaml'
         _candidates = []
@@ -224,7 +226,7 @@ class TwapStrategy(BaseStrategy):
 
         # ── Monitor client ────────────────────────────────────────────────
         version = self.config.get('version', 'v1.0')
-        _orders_tag_init = config_overrides.get('orders_tag', '') if config_overrides else ''
+        _orders_tag_init = self._orders_tag
         try:
             self._monitor = _MonitorClient() if _MonitorClient is not None else None
             if self._monitor is not None:
@@ -309,7 +311,8 @@ class TwapStrategy(BaseStrategy):
         # v1.2 ledger/state machine (always created if adaptive, alongside parent orders)
         self._ledgers: Dict[str, '_InventoryLedger'] = {}
         self._state_machine: Optional['_OrderStateMachine'] = None
-        self._pending_reprice: Dict[str, object] = {}  # oid → pending reprice action
+        self._pending_reprice: Dict[str, dict] = {}  # oid -> pending reprice metadata
+        self._fill_tracker: Dict[str, deque] = defaultdict(deque)
 
         if self._adaptive:
             if _StateBuilder is None:
@@ -372,7 +375,7 @@ class TwapStrategy(BaseStrategy):
                 if _log_enabled:
                     _log_path = os.path.join(
                         self._results_dir,
-                        f'decision_log_{self.date_str}.jsonl'
+                        f'decision_log{self._tag_suffix}_{self.date_str}.jsonl'
                     )
                     self._scorer.set_log_path(_log_path)
                 print(f"[Adaptive] mode enabled (fill_loaded={_fill_model.is_loaded} "
@@ -451,6 +454,63 @@ class TwapStrategy(BaseStrategy):
                 filled = self.pending_filled.get(cl_id, 0)
                 total += max(0, info['volume'] - filled)
         return total
+
+    def _record_fill(self, parent_order_id: str, timestamp: float, qty: int) -> None:
+        """Track recent fills per parent order for live progress features."""
+        qty = int(qty)
+        if qty <= 0 or not parent_order_id:
+            return
+        fills = self._fill_tracker[parent_order_id]
+        fills.append((float(timestamp), qty))
+        self._evict_old_fills(parent_order_id, float(timestamp), 10.0)
+
+    def _evict_old_fills(self, parent_order_id: str, now_ts: float, window_sec: float) -> None:
+        fills = self._fill_tracker.get(parent_order_id)
+        if not fills:
+            return
+        afternoon_start_ts = self._afternoon_start.timestamp()
+        if now_ts >= afternoon_start_ts:
+            while fills and fills[0][0] < afternoon_start_ts:
+                fills.popleft()
+        cutoff = now_ts - window_sec
+        while fills and fills[0][0] <= cutoff:
+            fills.popleft()
+        if not fills:
+            self._fill_tracker.pop(parent_order_id, None)
+
+    def _get_recent_fill_qty(self, parent_order_id: str, now: float, window_sec: float = 10.0) -> int:
+        """Return trailing-window fill quantity in (now - window_sec, now]."""
+        self._evict_old_fills(parent_order_id, float(now), float(window_sec))
+        fills = self._fill_tracker.get(parent_order_id)
+        if not fills:
+            return 0
+        cutoff = float(now) - float(window_sec)
+        return int(sum(qty for ts, qty in fills if cutoff < ts <= float(now)))
+
+    def _emit_pending_reprice_log(self, entry: dict) -> None:
+        scorer = getattr(self, '_scorer', None)
+        if scorer is None:
+            return
+        try:
+            scorer._emit_log(entry)
+        except Exception:
+            pass
+
+    def _drop_pending_reprice(self, oid: str, now: datetime, reason: str) -> None:
+        pending = self._pending_reprice.pop(oid, None)
+        if not pending:
+            return
+        self._emit_pending_reprice_log({
+            'log_type': 'pending_reprice_dropped',
+            'ts': now.isoformat(timespec='milliseconds'),
+            'trade_date': self.date_str,
+            'parent_order_id': oid,
+            'symbol': pending.get('symbol'),
+            'drop_reason': reason,
+            'original_action_type': pending.get('action_type'),
+            'original_target_qty': int(pending.get('target_qty', 0)),
+            'cancel_cl_id': pending.get('cancel_cl_id'),
+        })
 
     def _get_mid(self, symbol: str, po: ParentOrder) -> Optional[int]:
         """Return mid price as raw int (×10000). None if no tick available."""
@@ -763,6 +823,11 @@ class TwapStrategy(BaseStrategy):
                     po = self.parent_orders.get(oid)
                     if po is None:
                         continue
+                    if (
+                        oid in self._pending_reprice
+                        and getattr(action, 'action_type', '') in ('CANCEL_AND_REPRICE_PASSIVE', 'CANCEL_AND_CROSS')
+                    ):
+                        self._drop_pending_reprice(oid, now, 'superseded_by_new_action')
                     prior_info = score_details.get('prior_info', {}) if isinstance(score_details, dict) else {}
                     if getattr(action, 'order_qty', 0) > 0:
                         size_ratio = float(prior_info.get('size_prior_ratio', 0.0))
@@ -823,6 +888,8 @@ class TwapStrategy(BaseStrategy):
             return None, []
 
         if atype in ('CANCEL_AND_REPRICE_PASSIVE', 'CANCEL_AND_CROSS'):
+            if oid in self._pending_reprice:
+                self._drop_pending_reprice(oid, now, 'superseded_by_new_action')
             cancel_cl_id = action.cancel_target_cl_id
             cancels = []
             if cancel_cl_id:
@@ -843,7 +910,26 @@ class TwapStrategy(BaseStrategy):
                             pass
                     cancels.append(order_id)
             # Queue re-place for next slot (cancel must confirm first)
-            self._pending_reprice[oid] = action
+            self._pending_reprice[oid] = {
+                'action': action,
+                'action_type': atype,
+                'target_qty': int(getattr(action, 'order_qty', 0)),
+                'target_price': float(getattr(action, 'order_price', 0.0)),
+                'cancel_cl_id': cancel_cl_id,
+                'created_ts': now,
+                'symbol': po.symbol,
+            }
+            self._emit_pending_reprice_log({
+                'log_type': 'pending_reprice_created',
+                'ts': now.isoformat(timespec='milliseconds'),
+                'trade_date': self.date_str,
+                'parent_order_id': oid,
+                'symbol': po.symbol,
+                'action_type': atype,
+                'target_qty': int(getattr(action, 'order_qty', 0)),
+                'target_price': round(float(getattr(action, 'order_price', 0.0)), 4),
+                'cancel_cl_id': cancel_cl_id,
+            })
             return None, cancels
 
         # PLACE_* actions
@@ -875,17 +961,45 @@ class TwapStrategy(BaseStrategy):
         ledger = self._ledgers.get(oid)
         if pending_reprice is not None and ledger is not None and ledger.cancel_pending_qty <= 0:
             lot = po.lot_size()
-            qty = pending_reprice.order_qty
+            action = pending_reprice.get('action')
+            qty = int(getattr(action, 'order_qty', 0))
             if _SafetyChecks is not None:
                 qty = _SafetyChecks.clip_order_qty(qty, ledger, lot)
             if qty >= lot:
-                price = int(round(pending_reprice.order_price * 10000))
+                price = int(round(float(getattr(action, 'order_price', 0.0)) * 10000))
                 order = self._prepare_child_order(oid, po, qty, price, now)
                 self._pending_reprice.pop(oid, None)
                 if order is not None:
+                    created_ts = pending_reprice.get('created_ts')
+                    latency_ms = 0.0
+                    if isinstance(created_ts, datetime):
+                        latency_ms = max(0.0, (now - created_ts).total_seconds() * 1000.0)
+                    self._emit_pending_reprice_log({
+                        'log_type': 'pending_reprice_executed',
+                        'ts': now.isoformat(timespec='milliseconds'),
+                        'trade_date': self.date_str,
+                        'parent_order_id': oid,
+                        'symbol': po.symbol,
+                        'actual_qty': int(qty),
+                        'actual_price': round(float(price / 10000.0), 4),
+                        'latency_ms': round(float(latency_ms), 3),
+                        'cancel_cl_id': pending_reprice.get('cancel_cl_id'),
+                    })
                     return [], order
             else:
-                self._pending_reprice.pop(oid, None)
+                self._drop_pending_reprice(oid, now, 'qty_below_lot')
+        elif pending_reprice is not None and ledger is not None:
+            cancel_cl_id = pending_reprice.get('cancel_cl_id')
+            cancel_info = self.pending_orders.get(cancel_cl_id or '', {})
+            cancel_submit_ts = cancel_info.get('submit_time')
+            if isinstance(cancel_submit_ts, datetime):
+                waited_sec = (now - cancel_submit_ts).total_seconds()
+                if waited_sec >= self._cancel_sec * self._cancel_ext:
+                    self._drop_pending_reprice(oid, now, 'cancel_not_confirmed')
+            elif ledger.available_to_send_qty <= 0 and ledger.cancel_pending_qty <= 0:
+                self._drop_pending_reprice(oid, now, 'available_qty_exhausted')
+            if oid in self._pending_reprice:
+                return [], None
 
         # 1. Cancel stale orders (撤单) — price-aware
         cancels = self._collect_stale_cancels(oid, po, now,
@@ -934,6 +1048,7 @@ class TwapStrategy(BaseStrategy):
                 ledger=ledger,
                 state_machine=self._state_machine,
                 recent_orders=order_events,
+                recent_fill_qty_10s=self._get_recent_fill_qty(oid, now.timestamp(), 10.0),
             )
             if state is None:
                 # Fallback to mid when tick unavailable
@@ -1217,6 +1332,7 @@ class TwapStrategy(BaseStrategy):
                 if diff > 0:
                     po.filled_volume  += diff
                     po.filled_turnover += order.filled_price * diff
+                    self._record_fill(parent_oid, self.now.timestamp(), diff)
                     # v1.2: ledger + state machine fill
                     if ledger is not None:
                         try:
@@ -1344,7 +1460,7 @@ class TwapStrategy(BaseStrategy):
                 return
             df = pd.DataFrame(rows)
             out_path = os.path.join(self._results_dir,
-                                    f'child_orders_{self.date_str}.parquet')
+                                    f'child_orders{self._tag_suffix}_{self.date_str}.parquet')
             df.to_parquet(out_path, index=False)
             print(f"Child orders saved to {out_path} ({len(rows)} records)")
         except Exception as exc:
@@ -1352,6 +1468,9 @@ class TwapStrategy(BaseStrategy):
 
     def on_exit(self, reason, user_data):
         try:
+            for oid in list(self._pending_reprice.keys()):
+                self._drop_pending_reprice(oid, self.now, 'available_qty_exhausted')
+
             print("\n" + "=" * 70)
             print("TWAP EXECUTION RESULTS")
             print("=" * 70)
@@ -1409,10 +1528,8 @@ class TwapStrategy(BaseStrategy):
 
             # Save results to results/{version}/ — use orders_tag suffix if set
             os.makedirs(self._results_dir, exist_ok=True)
-            _orders_tag = self.config.get('orders_tag', '')
-            _tag_suffix = f'_{_orders_tag}' if _orders_tag else ''
             out_path = os.path.join(self._results_dir,
-                                    f'results{_tag_suffix}_{self.date_str}.yaml')
+                                    f'results{self._tag_suffix}_{self.date_str}.yaml')
             with open(out_path, 'w', encoding='utf-8') as f:
                 yaml.dump({'date': self.date_str, 'results': results,
                            'trade_count': len(self.trade_log)},

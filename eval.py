@@ -44,19 +44,24 @@ def load_results(date_str: str, tag: str = '', version: str = '') -> List[dict]:
     return data.get('results', [])
 
 
-def load_tca_benchmarks(date_str: str, version: str = '') -> Dict[str, dict]:
+def load_tca_benchmarks(date_str: str, version: str = '', tag: str = '') -> Dict[str, dict]:
     filename = f'tca_benchmarks_{date_str}.yaml'
+    tagged_filename = f'tca_benchmarks_{tag}_{date_str}.yaml' if tag else ''
     # Lookup: versioned dir → local config → optimal_execution config
     candidates = []
     if version:
+        if tagged_filename:
+            candidates.append(os.path.join(_results_dir(version), tagged_filename))
         candidates.append(os.path.join(_results_dir(version), filename))
-    candidates += [
-        os.path.join(BASE_DIR, 'config', filename),
-        os.path.join(OPT_CFG_DIR, filename),
-    ]
+    if tagged_filename:
+        candidates.append(os.path.join(BASE_DIR, 'config', tagged_filename))
+    candidates.append(os.path.join(BASE_DIR, 'config', filename))
+    if tagged_filename:
+        candidates.append(os.path.join(OPT_CFG_DIR, tagged_filename))
+    candidates.append(os.path.join(OPT_CFG_DIR, filename))
     path = next((p for p in candidates if os.path.exists(p)), None)
     if path is None:
-        print(f"[Eval] TCA benchmarks not found: {filename}")
+        print(f"[Eval] TCA benchmarks not found: {tagged_filename or filename}")
         return {}
     with open(path, encoding='utf-8') as f:
         return yaml.safe_load(f) or {}
@@ -132,9 +137,9 @@ def evaluate(results: List[dict], label: str = '') -> dict:
     }
 
 
-def compare_tca(results: List[dict], date_str: str, version: str = '') -> dict:
+def compare_tca(results: List[dict], date_str: str, version: str = '', tag: str = '') -> dict:
     """Compare strategy VWAP against real institutional VWAP from TCA data."""
-    tca = load_tca_benchmarks(date_str, version=version)
+    tca = load_tca_benchmarks(date_str, version=version, tag=tag)
     if not tca:
         return {}
 
@@ -226,7 +231,7 @@ def main():
         if results:
             evaluate(results, label=date)
             if args.tca:
-                compare_tca(results, date, version=version)
+                compare_tca(results, date, version=version, tag=tag)
     else:
         # Multi-date: aggregate all results
         all_results = []
@@ -251,7 +256,7 @@ def main():
                 for date in dates:
                     r = load_results(date, tag=tag, version=version)
                     if r:
-                        tca = load_tca_benchmarks(date, version=version)
+                        tca = load_tca_benchmarks(date, version=version, tag=tag)
                         if tca:
                             completed = _fully_completed_results(r)
                             for item in completed:

@@ -33,6 +33,11 @@ _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _TRADING_HOURS_START = 9 * 60 + 30   # 09:30 in minutes
 _TRADING_HOURS_END   = 15 * 60 + 0   # 15:00 in minutes
 
+_PENDING_REPRICE_TERMINALS = {
+    'pending_reprice_executed',
+    'pending_reprice_dropped',
+}
+
 
 def load_config() -> dict:
     yaml_path = os.path.join(_BASE, 'config', 'strategy.yaml')
@@ -320,6 +325,42 @@ def check_institution_prior_alignment(records: list[dict]) -> dict:
     }
 
 
+def check_pending_reprice_lifecycle(records: list[dict]) -> dict:
+    created = {}
+    duplicate_terminal = 0
+    missing_terminal = 0
+    orphan_terminal = 0
+
+    for rec in records:
+        log_type = rec.get('log_type')
+        if log_type == 'pending_reprice_created':
+            key = (rec.get('parent_order_id'), rec.get('cancel_cl_id'))
+            created[key] = {'created': rec, 'terminals': []}
+        elif log_type in _PENDING_REPRICE_TERMINALS:
+            key = (rec.get('parent_order_id'), rec.get('cancel_cl_id'))
+            if key not in created:
+                orphan_terminal += 1
+                continue
+            created[key]['terminals'].append(log_type)
+
+    for item in created.values():
+        terminal_count = len(item['terminals'])
+        if terminal_count == 0:
+            missing_terminal += 1
+        elif terminal_count > 1:
+            duplicate_terminal += 1
+
+    violations = missing_terminal + duplicate_terminal + orphan_terminal
+    return {
+        'created_count': len(created),
+        'missing_terminal': missing_terminal,
+        'duplicate_terminal': duplicate_terminal,
+        'orphan_terminal': orphan_terminal,
+        'violations': violations,
+        'pass': violations == 0,
+    }
+
+
 # ─── v1.1 compatibility checks ────────────────────────────────────────────────
 
 def validate_v11_checks(records: list[dict], adap_cfg: dict) -> tuple[list[str], list[dict], dict, dict]:
@@ -336,6 +377,8 @@ def validate_v11_checks(records: list[dict], adap_cfg: dict) -> tuple[list[str],
         return rec.get('candidate_actions', rec.get('candidates', []))
 
     for i, rec in enumerate(records):
+        if rec.get('log_type'):
+            continue
         if 'chosen_action' not in rec:
             errors.append(f"Record {i}: missing 'chosen_action'")
 
@@ -373,11 +416,13 @@ def validate_v11_checks(records: list[dict], adap_cfg: dict) -> tuple[list[str],
 
 # ─── Main validation ──────────────────────────────────────────────────────────
 
-def validate_decision_log(date: str, results_dir: str, safety_only: bool = False) -> tuple[bool, dict]:
+def validate_decision_log(date: str, results_dir: str, safety_only: bool = False,
+                          orders_tag: str = '') -> tuple[bool, dict]:
     """
     Returns (overall_pass, report_dict).
     """
-    log_path = os.path.join(results_dir, f'decision_log_{date}.jsonl')
+    suffix = f'_{orders_tag}' if orders_tag else ''
+    log_path = os.path.join(results_dir, f'decision_log{suffix}_{date}.jsonl')
     if not os.path.exists(log_path):
         print(f"[FAIL] Decision log not found: {log_path}")
         return False, {}
@@ -405,12 +450,13 @@ def validate_decision_log(date: str, results_dir: str, safety_only: bool = False
     adap_cfg = cfg.get('adaptive', {})
     version = cfg.get('version', 'v1.1')
     is_v12 = version >= 'v1.2'
+    decision_records = [rec for rec in records if not rec.get('log_type')]
 
     # ── v1.2 safety tier ─────────────────────────────────────────────────────
     safety_tier = {}
     if is_v12:
-        ledger_result      = check_ledger_invariants(records)
-        completion_result  = check_completion_rates(records)
+        ledger_result      = check_ledger_invariants(decision_records)
+        completion_result  = check_completion_rates(decision_records)
 
         safety_tier = {
             'SC-001_available_negative':  {
@@ -431,6 +477,7 @@ def validate_decision_log(date: str, results_dir: str, safety_only: bool = False
                 'malformed_lines': malformed_count,
                 'pass': completion_result['violations'] == 0 and malformed_count == 0,
             },
+            'pending_reprice_lifecycle_complete': check_pending_reprice_lifecycle(records),
         }
         safety_violations = sum(v.get('violations', 0) for v in safety_tier.values())
         safety_pass = all(v['pass'] for v in safety_tier.values())
@@ -462,19 +509,19 @@ def validate_decision_log(date: str, results_dir: str, safety_only: bool = False
             print("\n--- Behaviour Tier ---")
             print("  [SKIP] safety-only mode")
         else:
-            dist_result   = check_action_distribution(records)
-            kc_result     = check_keep_cancel_rate(records)
-            reprice_result = check_reprice_rate_vs_best(records)
-            evstream_result = check_event_stream_coverage(records)
+            dist_result   = check_action_distribution(decision_records)
+            kc_result     = check_keep_cancel_rate(decision_records)
+            reprice_result = check_reprice_rate_vs_best(decision_records)
+            evstream_result = check_event_stream_coverage(decision_records)
 
             behaviour_tier = {
                 'SC-005_keep_cancel_rate':  kc_result,
                 'SC-006_reprice_vs_best':   reprice_result,
                 'SC-007_action_distribution': dist_result,
                 'SC-008_event_stream_coverage': evstream_result,
-                'SC-009_v13_field_completeness': check_v13_field_completeness(records),
-                'SC-010_block_reason_completeness': check_block_reason_completeness(records),
-                'SC-011_institution_prior_alignment': check_institution_prior_alignment(records),
+                'SC-009_v13_field_completeness': check_v13_field_completeness(decision_records),
+                'SC-010_block_reason_completeness': check_block_reason_completeness(decision_records),
+                'SC-011_institution_prior_alignment': check_institution_prior_alignment(decision_records),
             }
             behaviour_pass = all(v.get('pass', True) for v in behaviour_tier.values())
 
@@ -515,7 +562,8 @@ def validate_decision_log(date: str, results_dir: str, safety_only: bool = False
             'overall_pass':     overall_pass,
             'safety_only':      bool(safety_only),
         }
-        report_path = os.path.join(results_dir, f'safety_report_{date}.json')
+        suffix = f'_{orders_tag}' if orders_tag else ''
+        report_path = os.path.join(results_dir, f'safety_report{suffix}_{date}.json')
         os.makedirs(results_dir, exist_ok=True)
         with open(report_path, 'w', encoding='utf-8') as fh:
             json.dump(report, fh, indent=2, default=str)
@@ -539,6 +587,7 @@ def main():
     parser = argparse.ArgumentParser(description='Validate adaptive decision log (v1.2)')
     parser.add_argument('--date',        required=True, help='Trading date YYYYMMDD')
     parser.add_argument('--results-dir', default=None,  help='Results directory (default: results/{version})')
+    parser.add_argument('--orders-tag', default='', help='Tagged results suffix, e.g. smoke200')
     parser.add_argument('--safety-only', action='store_true', help='Only enforce safety-tier checks; skip behaviour-tier gating.')
     args = parser.parse_args()
 
@@ -556,7 +605,12 @@ def main():
         if not os.path.isabs(results_dir):
             results_dir = os.path.join(_BASE, results_dir)
 
-    ok, report = validate_decision_log(args.date, results_dir, safety_only=args.safety_only)
+    ok, report = validate_decision_log(
+        args.date,
+        results_dir,
+        safety_only=args.safety_only,
+        orders_tag=args.orders_tag,
+    )
     if ok:
         sys.exit(0)
     else:

@@ -34,14 +34,16 @@ def classify_execution_mode(state: dict, config: dict) -> dict:
     lag_pressure = max(0.0, -schedule_gap_ratio)
     progress_shortfall = max(0.0, 1.0 - recent_fill_progress_ratio)
     tail_risk = max(0.0, time_ratio - hard_tail_time_ratio)
+    tail_pressure = tail_weight * float(tail_window_flag or tail_risk > 0)
+    pressure_score_components = {
+        "lag_pressure": float(lag_weight * lag_pressure),
+        "rate_pressure": float(rate_weight * required_rate),
+        "stale_pressure": float(stale_weight * stale_score),
+        "progress_shortfall": float(progress_weight * progress_shortfall),
+        "tail_pressure": float(tail_pressure),
+    }
 
-    pressure_score = (
-        lag_weight * lag_pressure
-        + rate_weight * required_rate
-        + stale_weight * stale_score
-        + progress_weight * progress_shortfall
-        + tail_weight * float(tail_window_flag or tail_risk > 0)
-    )
+    pressure_score = sum(pressure_score_components.values())
 
     reasons = []
     if high_pressure_flag:
@@ -84,4 +86,5 @@ def classify_execution_mode(state: dict, config: dict) -> dict:
         "pressure_score": float(pressure_score),
         "tail_risk_score": float(tail_risk),
         "late_stage_gate": int(late_stage_gate),
+        "pressure_score_components": pressure_score_components,
     }
